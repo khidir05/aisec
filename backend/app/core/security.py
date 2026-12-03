@@ -155,12 +155,24 @@ class LogRedactor:
         for val in values:
             self.register(val)
 
+    _NON_SECRET_META_KEYS = {"login_endpoint", "username_field", "password_field", "login_mode"}
+
     def register_credentials(self, creds: dict[str, Any] | None) -> None:
         if not creds:
             return
         for key, val in creds.items():
+            if str(key).lower() in self._NON_SECRET_META_KEYS:
+                continue
             if isinstance(val, str):
                 self.register(val)
+                if str(key).lower() == "bearer_token" and val.lower().startswith("bearer "):
+                    self.register(val[7:].strip())
+                elif str(key).lower() == "cookie":
+                    for part in val.split(";"):
+                        if "=" in part:
+                            cval = part.split("=", 1)[1].strip()
+                            if len(cval) >= 6:
+                                self.register(cval)
             elif isinstance(val, dict):
                 for sub_val in val.values():
                     if isinstance(sub_val, str):

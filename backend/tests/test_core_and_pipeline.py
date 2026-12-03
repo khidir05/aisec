@@ -564,6 +564,10 @@ def test_auto_login_exchange_and_repeater_scope_guard():
             assert "MyLoginPass!" not in logs_text
             assert "jwt_from_login_999" not in logs_text
             assert "cookie_from_login_888" not in logs_text
+            assert f"{base_url}/api/login" in logs_text
+
+            report = client.get(f"/api/scans/{scan_id}/report").json()
+            assert all(ep["url"] != "***REDACTED***" for ep in report["endpoints"])
 
             # Repeater scope guard blocks out-of-scope URL when scan_id is supplied
             blocked = client.post(
