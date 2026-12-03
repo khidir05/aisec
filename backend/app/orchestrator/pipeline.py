@@ -209,14 +209,15 @@ async def run_phase_1(scan_id: str) -> None:
 
         await run_phase_2(scan_id)
     except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         async with factory() as db:
             job = await db.get(ScanJob, scan_id)
             if job and job.state not in {ScanState.FAILED.value, ScanState.CANCELLED.value}:
                 job.state = ScanState.FAILED.value
-                job.error_message = str(exc)
+                job.error_message = err_text
                 await db.commit()
-        await _append_log(scan_id, ScanState.FAILED.value, "ERROR", "orchestrator", f"Phase 1 failed: {exc}", redactor)
-        await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.FAILED.value, "error": str(exc)})
+        await _append_log(scan_id, ScanState.FAILED.value, "ERROR", "orchestrator", f"Phase 1 failed: {err_text}", redactor)
+        await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.FAILED.value, "error": err_text})
 
 
 async def run_phase_2(scan_id: str) -> None:
@@ -237,6 +238,7 @@ async def run_phase_2(scan_id: str) -> None:
         pretest_cfg = job.pretest_report_config or {}
 
     creds: dict[str, Any] | None = None
+    final_phase = ScanState.SHOW_REPORTING.value
     try:
         if secret_mode == "EPHEMERAL":
             creds = await ephemeral_store.get(scan_id)
@@ -425,14 +427,16 @@ async def run_phase_2(scan_id: str) -> None:
             await export_scan_document(scan_id=scan_id, override_config=None)
 
     except Exception as exc:
+        final_phase = ScanState.FAILED.value
+        err_text = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         async with factory() as db:
             job = await db.get(ScanJob, scan_id)
             if job and job.state not in {ScanState.FAILED.value, ScanState.CANCELLED.value}:
                 job.state = ScanState.FAILED.value
-                job.error_message = str(exc)
+                job.error_message = err_text
                 await db.commit()
-        await _append_log(scan_id, ScanState.FAILED.value, "ERROR", "orchestrator", f"Phase 2 failed: {exc}", redactor)
-        await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.FAILED.value, "error": str(exc)})
+        await _append_log(scan_id, ScanState.FAILED.value, "ERROR", "orchestrator", f"Phase 2 failed: {err_text}", redactor)
+        await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.FAILED.value, "error": err_text})
     finally:
         # Strict Ephemeral wipe guarantee regardless of outcome
         if secret_mode == "EPHEMERAL":
@@ -440,7 +444,7 @@ async def run_phase_2(scan_id: str) -> None:
             creds = None
             await _append_log(
                 scan_id,
-                ScanState.SHOW_REPORTING.value,
+                final_phase,
                 "INFO",
                 "security",
                 "Ephemeral Crucial Key wiped from memory and temporary store.",

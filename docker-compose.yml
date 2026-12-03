@@ -104,6 +104,8 @@ services:
       RUNNER_MODE: ${RUNNER_MODE:-remote}
       RUNNER_SERVICE_URL: ${RUNNER_SERVICE_URL:-http://runners:17490}
       PROXY_CONTROL_URL: ${PROXY_CONTROL_URL:-http://proxy:17489}
+      AISEC_ENCRYPTION_KEY: ${AISEC_ENCRYPTION_KEY:-}
+      AISEC_RUNNER_TOKEN: ${AISEC_RUNNER_TOKEN:-aisec_internal_runner_token_change_me}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:17400,http://127.0.0.1:17400}
     ports:
       - "${AISEC_API_PORT:-17410}:17410"
@@ -136,6 +138,8 @@ services:
       RUNNER_MODE: ${RUNNER_MODE:-remote}
       RUNNER_SERVICE_URL: ${RUNNER_SERVICE_URL:-http://runners:17490}
       PROXY_CONTROL_URL: ${PROXY_CONTROL_URL:-http://proxy:17489}
+      AISEC_ENCRYPTION_KEY: ${AISEC_ENCRYPTION_KEY:-}
+      AISEC_RUNNER_TOKEN: ${AISEC_RUNNER_TOKEN:-aisec_internal_runner_token_change_me}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

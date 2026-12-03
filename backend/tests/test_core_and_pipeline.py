@@ -620,3 +620,10 @@ def test_proxy_status_endpoint():
         body = resp.json()
         assert "online" in body
         assert body["proxy_port"] == 17488
+
+
+def test_secret_vault_fallback_consistent_across_instances():
+    v1 = SecretVault(key_material="")
+    v2 = SecretVault(key_material="CHANGE_ME_GENERATE_32_BYTE_BASE64_KEY_HERE")
+    token = v1.encrypt_dict({"bearer_token": "cross_container_secret"})
+    assert v2.decrypt_dict(token) == {"bearer_token": "cross_container_secret"}
