@@ -1,0 +1,165 @@
+export type ScanState =
+  | "START_TESTING"
+  | "PROCESS_TESTING_PHASE_1"
+  | "WAITING_CRUCIAL_KEY"
+  | "PROCESS_TESTING_CONTINUE"
+  | "SHOW_REPORTING"
+  | "EXPORT_REPORTING_INTO_DOCUMENT"
+  | "COMPLETED"
+  | "FAILED"
+  | "CANCELLED";
+
+export type SecretMode = "EPHEMERAL" | "PERSISTENT";
+export type Severity = "CRITICAL" | "HIGH" | "MEDIUM" | "LOW" | "INFO";
+export type ReportFormat = "markdown" | "pdf" | "docx";
+
+export interface AIConfig {
+  base_url: string;
+  api_key: string;
+  model: string;
+  temperature: number;
+}
+
+export interface PretestReportConfig {
+  language: string;
+  format: ReportFormat;
+  sections: string[];
+  auto_export: boolean;
+  ai: AIConfig;
+}
+
+export interface CrucialKeyTrigger {
+  method: string;
+  url: string;
+  status_code: number;
+  reasons: string[];
+}
+
+export interface CrucialKeyPrompt {
+  reason: string;
+  suggested_fields: string[];
+  trigger_endpoints: CrucialKeyTrigger[];
+}
+
+export interface ReportDocumentItem {
+  id: string;
+  format: ReportFormat;
+  language: string;
+  ai_endpoint: string;
+  ai_model: string;
+  content_markdown: string;
+  created_at: string | null;
+}
+
+export interface ScanJobItem {
+  id: string;
+  project_id: string;
+  state: ScanState;
+  target_url: string;
+  allowed_scopes: string[];
+  scan_config: Record<string, unknown>;
+  pretest_report_config: PretestReportConfig;
+  crucial_key_prompt: CrucialKeyPrompt | null;
+  secret_mode: string;
+  error_message: string | null;
+  has_report: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  finished_at: string | null;
+  documents?: ReportDocumentItem[];
+}
+
+export interface FindingItem {
+  id: string;
+  source_tool: string;
+  category: string;
+  severity: Severity;
+  title: string;
+  endpoint: string;
+  parameter: string | null;
+  description: string;
+  remediation: string;
+  evidence: Record<string, unknown>;
+  raw_tool_output: string;
+}
+
+export interface NetworkEventItem {
+  id: string;
+  source_tool: string;
+  method: string;
+  url: string;
+  status_code: number;
+  latency_ms: number;
+  request_headers: Record<string, unknown>;
+  request_body: string;
+  response_headers: Record<string, unknown>;
+  response_snippet: string;
+  tags: string[];
+}
+
+export interface PerformanceMetricItem {
+  endpoint: string;
+  vus: number;
+  duration_seconds: number;
+  total_requests: number;
+  rps: number;
+  p95_latency_ms: number;
+  avg_latency_ms: number;
+  error_rate_percent: number;
+  rate_limited_429_count: number;
+  thresholds_passed: boolean;
+}
+
+export interface UnifiedReport {
+  scan_id: string;
+  target: string;
+  generated_at: string;
+  summary: {
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+    info: number;
+    total_endpoints: number;
+    sqlmap_candidates: number;
+    performance_score: string;
+  };
+  findings: FindingItem[];
+  endpoints: NetworkEventItem[];
+  performance_metrics: PerformanceMetricItem[];
+  errors: string[];
+}
+
+export interface ScanLogItem {
+  id?: number;
+  level: string;
+  phase: string;
+  source: string;
+  message: string;
+  timestamp: string | null;
+}
+
+export interface ProjectItem {
+  id: string;
+  name: string;
+  target_url: string;
+  allowed_scopes: string[];
+  created_at: string | null;
+}
+
+export interface ProjectCredentialItem {
+  id: string;
+  project_id: string;
+  label: string;
+  key_type: string;
+  created_at: string | null;
+}
+
+export interface AppSettingsData {
+  ai_base_url: string;
+  has_api_key: boolean;
+  ai_model: string;
+  default_language: string;
+  default_format: ReportFormat;
+  default_sections: string[];
+}

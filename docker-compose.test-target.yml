@@ -1,0 +1,10 @@
+# Optional safe local test target for end-to-end verification:
+#   docker compose -f docker-compose.yml -f docker-compose.test-target.yml up -d
+services:
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: aisec-juice-shop
+    ports:
+      - "${AISEC_TEST_TARGET_PORT:-17430}:3000"
+    networks:
+      - aisec-net

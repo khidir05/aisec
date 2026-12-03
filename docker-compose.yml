@@ -1,0 +1,175 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: aisec-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aisec}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aisec_dev_password_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-aisec}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aisec} -d ${POSTGRES_DB:-aisec}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - aisec-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: aisec-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - aisec-net
+
+  zap:
+    image: ghcr.io/zaproxy/zaproxy:stable
+    container_name: aisec-zap
+    command: >
+      zap.sh -daemon -host 0.0.0.0 -port 17480
+      -config api.key=${ZAP_API_KEY:-aisec_zap_api_key}
+      -config api.addrs.addr.name=.*
+      -config api.addrs.addr.regex=true
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf 'http://localhost:17480/JSON/core/view/version/?apikey=${ZAP_API_KEY:-aisec_zap_api_key}' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    networks:
+      - aisec-net
+
+  runners:
+    build:
+      context: ./runners-image
+      dockerfile: Dockerfile
+    container_name: aisec-runners
+    environment:
+      AISEC_RUNNER_TOKEN: ${AISEC_RUNNER_TOKEN:-aisec_internal_runner_token_change_me}
+      AISEC_MAX_K6_VUS: ${AISEC_MAX_K6_VUS:-50}
+      AISEC_MAX_K6_DURATION_SECONDS: ${AISEC_MAX_K6_DURATION_SECONDS:-60}
+      AISEC_MAX_SQLMAP_RISK: ${AISEC_MAX_SQLMAP_RISK:-1}
+      AISEC_MAX_SQLMAP_LEVEL: ${AISEC_MAX_SQLMAP_LEVEL:-1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:17490/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - aisec-net
+
+  proxy:
+    build:
+      context: ./proxy
+      dockerfile: Dockerfile
+    container_name: aisec-proxy
+    environment:
+      AISEC_RUNNER_TOKEN: ${AISEC_RUNNER_TOKEN:-aisec_internal_runner_token_change_me}
+    ports:
+      - "${AISEC_PROXY_PORT:-17488}:17488"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:17489/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - aisec-net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: aisec-backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://aisec:aisec_dev_password_change_me@postgres:5432/aisec}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      ZAP_API_URL: ${ZAP_API_URL:-http://zap:17480}
+      ZAP_API_KEY: ${ZAP_API_KEY:-aisec_zap_api_key}
+      RUNNER_MODE: ${RUNNER_MODE:-remote}
+      RUNNER_SERVICE_URL: ${RUNNER_SERVICE_URL:-http://runners:17490}
+      PROXY_CONTROL_URL: ${PROXY_CONTROL_URL:-http://proxy:17489}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:17400,http://127.0.0.1:17400}
+    ports:
+      - "${AISEC_API_PORT:-17410}:17410"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      runners:
+        condition: service_healthy
+    networks:
+      - aisec-net
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: aisec-worker
+    command: taskiq worker app.worker:broker --workers 2
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://aisec:aisec_dev_password_change_me@postgres:5432/aisec}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      ZAP_API_URL: ${ZAP_API_URL:-http://zap:17480}
+      ZAP_API_KEY: ${ZAP_API_KEY:-aisec_zap_api_key}
+      RUNNER_MODE: ${RUNNER_MODE:-remote}
+      RUNNER_SERVICE_URL: ${RUNNER_SERVICE_URL:-http://runners:17490}
+      PROXY_CONTROL_URL: ${PROXY_CONTROL_URL:-http://proxy:17489}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      runners:
+        condition: service_healthy
+    networks:
+      - aisec-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:17410}
+        NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:17410}
+    container_name: aisec-frontend
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:17410}
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:17410}
+    ports:
+      - "${AISEC_WEB_PORT:-17400}:17400"
+    depends_on:
+      - backend
+    networks:
+      - aisec-net
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  aisec-net:
+    driver: bridge

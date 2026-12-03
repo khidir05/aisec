@@ -1,0 +1,525 @@
+"""FastAPI application: REST API, WebSocket live stream, Repeater/Decoder workbench, and Exporter."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.ai.provider import AIProvider
+from app.core.config import get_settings
+from app.core.events import event_hub
+from app.core.scope_guard import ScopeGuard, ScopeViolationError, is_private_or_loopback, normalize_target_url
+from app.core.security import LogRedactor, SecretVault
+from app.core.state_machine import ScanState, assert_transition
+from app.db.session import dispose_db, get_db, init_db
+from app.models.entities import AppSettings, Project, ProjectCredential, ReportDocument, ScanJob, ScanLog
+from app.orchestrator.pipeline import ephemeral_store, export_scan_document
+from app.schemas.finding import (
+    AIConfigSchema,
+    AppSettingsUpdate,
+    CrucialKeySubmitRequest,
+    ExportDocumentRequest,
+    ReplayRequestPayload,
+    SecretMode,
+    StartScanRequest,
+)
+from app.worker import dispatch_phase_1, dispatch_phase_2
+
+settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await init_db()
+    yield
+    await dispose_db()
+
+
+app = FastAPI(title="aisec API", version="0.1.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def optional_admin_token_middleware(request: Request, call_next):
+    """When AISEC_ADMIN_TOKEN is configured, require it on all /api/* requests."""
+    active_token = get_settings().AISEC_ADMIN_TOKEN.strip()
+    if active_token and request.url.path.startswith("/api/") and request.method != "OPTIONS":
+        header_tok = request.headers.get("X-AISec-Token", "").strip()
+        auth_hdr = request.headers.get("Authorization", "").strip()
+        bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        supplied = header_tok or bearer_tok
+        if not supplied or not hmac.compare_digest(supplied, active_token):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized: invalid or missing AISEC_ADMIN_TOKEN"})
+    return await call_next(request)
+
+
+def _serialize_scan(job: ScanJob) -> dict[str, Any]:
+    return {
+        "id": job.id,
+        "project_id": job.project_id,
+        "state": job.state,
+        "target_url": job.target_url,
+        "allowed_scopes": job.allowed_scopes,
+        "scan_config": job.scan_config,
+        "pretest_report_config": job.pretest_report_config,
+        "crucial_key_prompt": job.crucial_key_prompt,
+        "secret_mode": job.secret_mode,
+        "error_message": job.error_message,
+        "has_report": job.unified_report is not None,
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+        "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+    }
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok", "service": "aisec-backend"}
+
+
+# ---------------------------------------------------------------------------
+# Rust Intercepting Proxy Control
+# ---------------------------------------------------------------------------
+@app.get("/api/proxy/status")
+async def proxy_status() -> dict[str, Any]:
+    if not settings.PROXY_CONTROL_URL:
+        return {"online": False, "proxy_port": settings.AISEC_PROXY_PORT, "detail": "PROXY_CONTROL_URL not configured"}
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(f"{settings.PROXY_CONTROL_URL.rstrip('/')}/health")
+            return {"online": resp.status_code == 200, "proxy_port": settings.AISEC_PROXY_PORT, "detail": resp.json()}
+    except Exception as exc:
+        return {"online": False, "proxy_port": settings.AISEC_PROXY_PORT, "detail": str(exc)}
+
+
+@app.post("/api/proxy/clear")
+async def proxy_clear() -> dict[str, Any]:
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.post(
+                f"{settings.PROXY_CONTROL_URL.rstrip('/')}/control/clear",
+                headers={"X-Runner-Token": settings.AISEC_RUNNER_TOKEN},
+            )
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Proxy unreachable: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Projects & Persistent Crucial Keys
+# ---------------------------------------------------------------------------
+@app.get("/api/projects")
+async def list_projects(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = (await db.execute(select(Project).order_by(desc(Project.created_at)))).scalars().all()
+    return [
+        {
+            "id": p.id,
+            "name": p.name,
+            "target_url": p.target_url,
+            "allowed_scopes": p.allowed_scopes,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+        }
+        for p in rows
+    ]
+
+
+@app.get("/api/projects/{project_id}/credentials")
+async def list_project_credentials(project_id: str, db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = (
+        await db.execute(
+            select(ProjectCredential)
+            .where(ProjectCredential.project_id == project_id)
+            .order_by(desc(ProjectCredential.created_at))
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": c.id,
+            "project_id": c.project_id,
+            "label": c.label,
+            "key_type": c.key_type,
+            "created_at": c.created_at.isoformat() if c.created_at else None,
+        }
+        for c in rows
+    ]
+
+
+@app.delete("/api/credentials/{credential_id}")
+async def delete_credential(credential_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    row = await db.get(ProjectCredential, credential_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Credential not found")
+    await db.delete(row)
+    await db.commit()
+    return {"status": "deleted"}
+
+
+# ---------------------------------------------------------------------------
+# Scans Lifecycle
+# ---------------------------------------------------------------------------
+@app.get("/api/scans")
+async def list_scans(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = (await db.execute(select(ScanJob).order_by(desc(ScanJob.created_at)).limit(50))).scalars().all()
+    return [_serialize_scan(job) for job in rows]
+
+
+@app.post("/api/scans/start")
+async def start_scan(req: StartScanRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    try:
+        guard = ScopeGuard(
+            target_url=req.target_url,
+            allowed_scopes=req.allowed_scopes,
+            authorization_confirmed=req.authorization_confirmed,
+        )
+    except ScopeViolationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Reuse existing project by target_url or create a new project
+    existing_proj = (
+        await db.execute(select(Project).where(Project.target_url == guard.target_url).limit(1))
+    ).scalar_one_or_none()
+    if existing_proj:
+        project = existing_proj
+    else:
+        project = Project(
+            name=req.project_name.strip(),
+            target_url=guard.target_url,
+            allowed_scopes=guard.allowed_scopes,
+        )
+        db.add(project)
+        await db.flush()
+
+    secret_mode = "PERSISTENT" if req.reuse_credential_id else req.default_secret_mode.value
+
+    job = ScanJob(
+        project_id=project.id,
+        state=ScanState.START_TESTING.value,
+        target_url=guard.target_url,
+        allowed_scopes=guard.allowed_scopes,
+        scan_config=req.scan_config.model_dump(mode="json"),
+        pretest_report_config=req.pretest_report_config.model_dump(mode="json"),
+        secret_mode=secret_mode,
+        persistent_credential_id=req.reuse_credential_id,
+    )
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+
+    await dispatch_phase_1(job.id)
+    return _serialize_scan(job)
+
+
+@app.get("/api/scans/{scan_id}")
+async def get_scan(scan_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    job = await db.get(ScanJob, scan_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    data = _serialize_scan(job)
+    docs = (
+        await db.execute(select(ReportDocument).where(ReportDocument.scan_id == scan_id).order_by(desc(ReportDocument.created_at)))
+    ).scalars().all()
+    data["documents"] = [
+        {
+            "id": d.id,
+            "format": d.format,
+            "language": d.language,
+            "ai_endpoint": d.ai_endpoint,
+            "ai_model": d.ai_model,
+            "content_markdown": d.content_markdown,
+            "created_at": d.created_at.isoformat() if d.created_at else None,
+        }
+        for d in docs
+    ]
+    return data
+
+
+@app.post("/api/scans/{scan_id}/crucial-key")
+async def submit_crucial_key(
+    scan_id: str,
+    req: CrucialKeySubmitRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    job = await db.get(ScanJob, scan_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    if job.state != ScanState.WAITING_CRUCIAL_KEY.value:
+        raise HTTPException(status_code=409, detail=f"Scan is in state {job.state}, not WAITING_CRUCIAL_KEY")
+
+    if req.skip:
+        job.secret_mode = "NONE"
+        job.persistent_credential_id = None
+    else:
+        creds_dict = req.credentials.model_dump(exclude_none=True)
+        if req.mode == SecretMode.PERSISTENT:
+            encrypted = SecretVault().encrypt_dict(creds_dict)
+            key_type = "bearer" if creds_dict.get("bearer_token") else ("cookie" if creds_dict.get("cookie") else "credentials")
+            cred_row = ProjectCredential(
+                project_id=job.project_id,
+                label=req.label,
+                key_type=key_type,
+                encrypted_payload=encrypted,
+            )
+            db.add(cred_row)
+            await db.flush()
+            job.secret_mode = SecretMode.PERSISTENT.value
+            job.persistent_credential_id = cred_row.id
+        else:
+            await ephemeral_store.put(scan_id, creds_dict)
+            job.secret_mode = SecretMode.EPHEMERAL.value
+            job.persistent_credential_id = None
+
+    job.crucial_key_prompt = None
+    job.state = assert_transition(ScanState(job.state), ScanState.PROCESS_TESTING_CONTINUE).value
+    await db.commit()
+    await db.refresh(job)
+
+    await dispatch_phase_2(job.id)
+    return _serialize_scan(job)
+
+
+@app.post("/api/scans/{scan_id}/cancel")
+async def cancel_scan(scan_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    job = await db.get(ScanJob, scan_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    if job.state in {ScanState.COMPLETED.value, ScanState.FAILED.value, ScanState.CANCELLED.value}:
+        return _serialize_scan(job)
+
+    job.state = ScanState.CANCELLED.value
+    await db.commit()
+    await ephemeral_store.wipe(scan_id)
+    await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.CANCELLED.value})
+    return _serialize_scan(job)
+
+
+@app.get("/api/scans/{scan_id}/report")
+async def get_scan_report(scan_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    job = await db.get(ScanJob, scan_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    if not job.unified_report:
+        raise HTTPException(status_code=404, detail="Report not generated yet")
+    return job.unified_report
+
+
+@app.get("/api/scans/{scan_id}/logs")
+async def get_scan_logs(scan_id: str, db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = (
+        await db.execute(select(ScanLog).where(ScanLog.scan_id == scan_id).order_by(ScanLog.id))
+    ).scalars().all()
+    return [
+        {
+            "id": l.id,
+            "level": l.level,
+            "phase": l.phase,
+            "source": l.source,
+            "message": l.message,
+            "timestamp": l.created_at.isoformat() if l.created_at else None,
+        }
+        for l in rows
+    ]
+
+
+@app.post("/api/scans/{scan_id}/export")
+async def trigger_export(scan_id: str, req: ExportDocumentRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    job = await db.get(ScanJob, scan_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    if not job.unified_report:
+        raise HTTPException(status_code=409, detail="Scan has not reached SHOW_REPORTING yet")
+
+    override = req.model_dump(exclude_none=True, mode="json")
+    doc = await export_scan_document(scan_id=scan_id, override_config=override)
+    return {
+        "id": doc.id,
+        "scan_id": doc.scan_id,
+        "format": doc.format,
+        "language": doc.language,
+        "ai_endpoint": doc.ai_endpoint,
+        "ai_model": doc.ai_model,
+        "content_markdown": doc.content_markdown,
+        "created_at": doc.created_at.isoformat() if doc.created_at else None,
+    }
+
+
+@app.get("/api/scans/{scan_id}/documents/{doc_id}/download")
+async def download_document(scan_id: str, doc_id: str, db: AsyncSession = Depends(get_db)):
+    doc = await db.get(ReportDocument, doc_id)
+    if not doc or doc.scan_id != scan_id:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if not doc.file_path or not Path(doc.file_path).exists():
+        raise HTTPException(status_code=404, detail="Exported file not found on disk")
+
+    ext_map = {"markdown": "md", "pdf": "pdf", "docx": "docx"}
+    media_map = {
+        "markdown": "text/markdown",
+        "pdf": "application/pdf",
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }
+    ext = ext_map.get(doc.format, "md")
+    return FileResponse(
+        path=doc.file_path,
+        media_type=media_map.get(doc.format, "application/octet-stream"),
+        filename=f"aisec-report-{scan_id}.{ext}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Built-in Repeater Workbench (Burp-style request replay inside authorized scope)
+# ---------------------------------------------------------------------------
+@app.post("/api/tools/repeater")
+async def repeater_replay(req: ReplayRequestPayload, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    try:
+        clean_url = normalize_target_url(req.url)
+    except ScopeViolationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    current_settings = get_settings()
+    parsed_host = urlparse(clean_url).hostname or ""
+    if not current_settings.AISEC_ALLOW_PRIVATE_TARGETS and is_private_or_loopback(parsed_host):
+        raise HTTPException(status_code=403, detail="Private/loopback targets are disabled by server policy.")
+
+    if req.scan_id:
+        job = await db.get(ScanJob, req.scan_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Scan not found")
+        guard = ScopeGuard(
+            target_url=job.target_url,
+            allowed_scopes=job.allowed_scopes,
+            authorization_confirmed=True,
+        )
+        if not guard.is_url_in_scope(clean_url):
+            raise HTTPException(status_code=403, detail="Repeater URL is outside the scan's authorized scope.")
+
+    redactor = LogRedactor()
+    for hk, hv in req.headers.items():
+        if hk.lower() in {"authorization", "cookie", "x-api-key"}:
+            redactor.register(hv)
+
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            resp = await client.request(
+                method=req.method.upper(),
+                url=clean_url,
+                headers=req.headers,
+                content=req.body.encode("utf-8") if req.body else None,
+            )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "status_code": resp.status_code,
+                "latency_ms": latency_ms,
+                "headers": redactor.redact_obj(dict(resp.headers)),
+                "body": redactor.redact_text(resp.text[:15000]),
+            }
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Replay request failed: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Global Settings & AI Endpoint Connection Test
+# ---------------------------------------------------------------------------
+@app.get("/api/settings")
+async def get_app_settings(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    row = await db.get(AppSettings, 1)
+    if not row:
+        row = AppSettings(
+            id=1,
+            ai_base_url=settings.AI_DEFAULT_BASE_URL,
+            ai_model=settings.AI_DEFAULT_MODEL,
+        )
+        db.add(row)
+        await db.commit()
+        await db.refresh(row)
+
+    return {
+        "ai_base_url": row.ai_base_url,
+        "has_api_key": bool(row.ai_api_key_encrypted),
+        "ai_model": row.ai_model,
+        "default_language": row.default_language,
+        "default_format": row.default_format,
+        "default_sections": row.default_sections,
+    }
+
+
+@app.put("/api/settings")
+async def update_app_settings(req: AppSettingsUpdate, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    row = await db.get(AppSettings, 1)
+    if not row:
+        row = AppSettings(id=1)
+        db.add(row)
+
+    if req.ai_base_url is not None:
+        row.ai_base_url = req.ai_base_url.strip()
+    if req.ai_api_key is not None and req.ai_api_key != "":
+        row.ai_api_key_encrypted = SecretVault().encrypt_dict({"api_key": req.ai_api_key.strip()})
+    if req.ai_model is not None:
+        row.ai_model = req.ai_model.strip()
+    if req.default_language is not None:
+        row.default_language = req.default_language
+    if req.default_format is not None:
+        row.default_format = req.default_format.value
+    if req.default_sections is not None:
+        row.default_sections = req.default_sections
+
+    await db.commit()
+    await db.refresh(row)
+    return {
+        "ai_base_url": row.ai_base_url,
+        "has_api_key": bool(row.ai_api_key_encrypted),
+        "ai_model": row.ai_model,
+        "default_language": row.default_language,
+        "default_format": row.default_format,
+        "default_sections": row.default_sections,
+    }
+
+
+@app.post("/api/settings/test-ai")
+async def test_ai_endpoint(req: AIConfigSchema) -> dict[str, Any]:
+    provider = AIProvider(base_url=req.base_url, api_key=req.api_key, model=req.model, temperature=req.temperature)
+    return await provider.test_connection()
+
+
+# ---------------------------------------------------------------------------
+# WebSocket Live Stream
+# ---------------------------------------------------------------------------
+@app.websocket("/ws/scans/{scan_id}")
+async def scan_websocket(websocket: WebSocket, scan_id: str) -> None:
+    active_token = get_settings().AISEC_ADMIN_TOKEN.strip()
+    if active_token:
+        supplied = websocket.query_params.get("token", "").strip()
+        if not supplied or not hmac.compare_digest(supplied, active_token):
+            await websocket.close(code=1008)
+            return
+    await event_hub.connect(scan_id, websocket)
+    stop_event = asyncio.Event()
+    forward_task = asyncio.create_task(event_hub.forward_redis_events(scan_id, stop_event))
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        stop_event.set()
+        forward_task.cancel()
+        event_hub.disconnect(scan_id, websocket)

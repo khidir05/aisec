@@ -1,0 +1,132 @@
+import type {
+  AIConfig,
+  AppSettingsData,
+  PretestReportConfig,
+  ProjectCredentialItem,
+  ProjectItem,
+  ReportDocumentItem,
+  ReportFormat,
+  ScanJobItem,
+  ScanLogItem,
+  SecretMode,
+  UnifiedReport,
+} from "./types";
+
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:17410";
+export const WS_BASE = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:17410";
+
+export function getAdminToken(): string {
+  if (typeof window === "undefined") return "";
+  return localStorage.getItem("aisec_admin_token") || "";
+}
+
+export function setAdminToken(token: string): void {
+  if (typeof window === "undefined") return;
+  if (token.trim()) {
+    localStorage.setItem("aisec_admin_token", token.trim());
+  } else {
+    localStorage.removeItem("aisec_admin_token");
+  }
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const adminToken = getAdminToken();
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(adminToken ? { "X-AISec-Token": adminToken } : {}),
+      ...(init?.headers || {}),
+    },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (body?.detail) {
+        message = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      }
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(message);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  listScans: () => apiFetch<ScanJobItem[]>("/api/scans"),
+  getScan: (scanId: string) => apiFetch<ScanJobItem>(`/api/scans/${scanId}`),
+  getScanReport: (scanId: string) => apiFetch<UnifiedReport>(`/api/scans/${scanId}/report`),
+  getScanLogs: (scanId: string) => apiFetch<ScanLogItem[]>(`/api/scans/${scanId}/logs`),
+  listProjects: () => apiFetch<ProjectItem[]>("/api/projects"),
+  listProjectCredentials: (projectId: string) =>
+    apiFetch<ProjectCredentialItem[]>(`/api/projects/${projectId}/credentials`),
+  deleteCredential: (credId: string) =>
+    apiFetch<{ status: string }>(`/api/credentials/${credId}`, { method: "DELETE" }),
+  startScan: (payload: {
+    project_name: string;
+    target_url: string;
+    allowed_scopes: string[];
+    authorization_confirmed: boolean;
+    default_secret_mode: SecretMode;
+    reuse_credential_id: string | null;
+    scan_config: Record<string, unknown>;
+    pretest_report_config: PretestReportConfig;
+  }) => apiFetch<ScanJobItem>("/api/scans/start", { method: "POST", body: JSON.stringify(payload) }),
+  submitCrucialKey: (
+    scanId: string,
+    payload: {
+      mode: SecretMode;
+      label: string;
+      skip: boolean;
+      credentials: {
+        username?: string;
+        password?: string;
+        bearer_token?: string;
+        cookie?: string;
+        custom_headers?: Record<string, string>;
+        login_endpoint?: string;
+        username_field?: string;
+        password_field?: string;
+        login_mode?: string;
+      };
+    }
+  ) => apiFetch<ScanJobItem>(`/api/scans/${scanId}/crucial-key`, { method: "POST", body: JSON.stringify(payload) }),
+  cancelScan: (scanId: string) => apiFetch<ScanJobItem>(`/api/scans/${scanId}/cancel`, { method: "POST" }),
+  exportDocument: (
+    scanId: string,
+    payload: {
+      format?: ReportFormat;
+      language?: string;
+      sections?: string[];
+      ai?: AIConfig;
+    }
+  ) => apiFetch<ReportDocumentItem>(`/api/scans/${scanId}/export`, { method: "POST", body: JSON.stringify(payload) }),
+  downloadUrl: (scanId: string, docId: string) => `${API_BASE}/api/scans/${scanId}/documents/${docId}/download`,
+  wsUrl: (scanId: string) => {
+    const tok = getAdminToken();
+    return tok ? `${WS_BASE}/ws/scans/${scanId}?token=${encodeURIComponent(tok)}` : `${WS_BASE}/ws/scans/${scanId}`;
+  },
+  replayRequest: (payload: { scan_id?: string; method: string; url: string; headers: Record<string, string>; body: string }) =>
+    apiFetch<{ status_code: number; latency_ms: number; headers: Record<string, string>; body: string }>(
+      "/api/tools/repeater",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  getSettings: () => apiFetch<AppSettingsData>("/api/settings"),
+  updateSettings: (payload: {
+    ai_base_url?: string;
+    ai_api_key?: string;
+    ai_model?: string;
+    default_language?: string;
+    default_format?: ReportFormat;
+    default_sections?: string[];
+  }) => apiFetch<AppSettingsData>("/api/settings", { method: "PUT", body: JSON.stringify(payload) }),
+  testAiConnection: (payload: AIConfig) =>
+    apiFetch<{ ok: boolean; detail: string }>("/api/settings/test-ai", { method: "POST", body: JSON.stringify(payload) }),
+  getProxyStatus: () =>
+    apiFetch<{ online: boolean; proxy_port: number; detail: unknown }>("/api/proxy/status"),
+  clearProxyTraffic: () =>
+    apiFetch<{ cleared: boolean }>("/api/proxy/clear", { method: "POST" }),
+};

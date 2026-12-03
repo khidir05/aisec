@@ -1,0 +1,183 @@
+"""Pydantic schemas for Unified Finding/Report, Scan requests, Crucial Key, and AI Export."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class SecretMode(StrEnum):
+    EPHEMERAL = "EPHEMERAL"
+    PERSISTENT = "PERSISTENT"
+
+
+class Severity(StrEnum):
+    CRITICAL = "CRITICAL"
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+    INFO = "INFO"
+
+
+class ReportFormat(StrEnum):
+    MARKDOWN = "markdown"
+    PDF = "pdf"
+    DOCX = "docx"
+
+
+class AIConfigSchema(BaseModel):
+    base_url: str = Field(default="http://host.docker.internal:11434/v1")
+    api_key: str = Field(default="")
+    model: str = Field(default="llama3.1")
+    temperature: float = Field(default=0.2, ge=0.0, le=1.0)
+
+
+class PretestReportConfigSchema(BaseModel):
+    language: str = Field(default="id")  # "id" | "en"
+    format: ReportFormat = Field(default=ReportFormat.MARKDOWN)
+    sections: list[str] = Field(
+        default_factory=lambda: [
+            "executive_summary",
+            "scope_and_methodology",
+            "vulnerability_findings",
+            "performance_metrics",
+            "remediation_plan",
+        ]
+    )
+    auto_export: bool = Field(default=False)
+    ai: AIConfigSchema = Field(default_factory=AIConfigSchema)
+
+
+class ScanParametersSchema(BaseModel):
+    enable_zap: bool = True
+    enable_ajax_spider: bool = True
+    enable_proxy_capture: bool = True
+    enable_sqlmap: bool = True
+    enable_k6: bool = True
+    rate_limit_rps: int = Field(default=10, ge=1, le=100)
+    k6_vus: int = Field(default=15, ge=1, le=100)
+    k6_duration_seconds: int = Field(default=15, ge=5, le=120)
+    sqlmap_risk: int = Field(default=1, ge=1, le=3)
+    sqlmap_level: int = Field(default=1, ge=1, le=5)
+    burp_import_har: str | None = None
+    burp_import_xml: str | None = None
+
+
+class StartScanRequest(BaseModel):
+    project_name: str = Field(min_length=1, max_length=160)
+    target_url: str = Field(min_length=4, max_length=512)
+    allowed_scopes: list[str] = Field(default_factory=list)
+    authorization_confirmed: bool = False
+    default_secret_mode: SecretMode = SecretMode.EPHEMERAL
+    reuse_credential_id: str | None = None
+    scan_config: ScanParametersSchema = Field(default_factory=ScanParametersSchema)
+    pretest_report_config: PretestReportConfigSchema = Field(default_factory=PretestReportConfigSchema)
+
+
+class CrucialKeyPayload(BaseModel):
+    username: str | None = None
+    password: str | None = None
+    bearer_token: str | None = None
+    cookie: str | None = None
+    custom_headers: dict[str, str] = Field(default_factory=dict)
+    login_endpoint: str | None = None
+    username_field: str = Field(default="username", max_length=64)
+    password_field: str = Field(default="password", max_length=64)
+    login_mode: str = Field(default="auto")  # auto | json | form | basic
+
+
+class CrucialKeySubmitRequest(BaseModel):
+    mode: SecretMode = SecretMode.EPHEMERAL
+    label: str = Field(default="Session Crucial Key", max_length=120)
+    skip: bool = False
+    credentials: CrucialKeyPayload = Field(default_factory=CrucialKeyPayload)
+
+
+class FindingSchema(BaseModel):
+    id: str
+    source_tool: str
+    category: str
+    severity: Severity
+    title: str
+    endpoint: str
+    parameter: str | None = None
+    description: str = ""
+    remediation: str = ""
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    raw_tool_output: str = ""
+
+
+class NetworkEventSchema(BaseModel):
+    id: str
+    source_tool: str
+    method: str
+    url: str
+    status_code: int
+    latency_ms: int
+    request_headers: dict[str, Any] = Field(default_factory=dict)
+    request_body: str = ""
+    response_headers: dict[str, Any] = Field(default_factory=dict)
+    response_snippet: str = ""
+    tags: list[str] = Field(default_factory=list)
+
+
+class PerformanceMetricSchema(BaseModel):
+    endpoint: str
+    vus: int
+    duration_seconds: int
+    total_requests: int
+    rps: float
+    p95_latency_ms: float
+    avg_latency_ms: float
+    error_rate_percent: float
+    rate_limited_429_count: int = 0
+    thresholds_passed: bool = True
+
+
+class ReportSummarySchema(BaseModel):
+    critical: int = 0
+    high: int = 0
+    medium: int = 0
+    low: int = 0
+    info: int = 0
+    total_endpoints: int = 0
+    sqlmap_candidates: int = 0
+    performance_score: str = "healthy"
+
+
+class UnifiedReportSchema(BaseModel):
+    scan_id: str
+    target: str
+    generated_at: datetime
+    summary: ReportSummarySchema
+    findings: list[FindingSchema] = Field(default_factory=list)
+    endpoints: list[NetworkEventSchema] = Field(default_factory=list)
+    performance_metrics: list[PerformanceMetricSchema] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
+class ExportDocumentRequest(BaseModel):
+    format: ReportFormat | None = None
+    language: str | None = None
+    sections: list[str] | None = None
+    ai: AIConfigSchema | None = None
+
+
+class ReplayRequestPayload(BaseModel):
+    scan_id: str | None = None
+    method: str = "GET"
+    url: str
+    headers: dict[str, str] = Field(default_factory=dict)
+    body: str = ""
+
+
+class AppSettingsUpdate(BaseModel):
+    ai_base_url: str | None = None
+    ai_api_key: str | None = None
+    ai_model: str | None = None
+    default_language: str | None = None
+    default_format: ReportFormat | None = None
+    default_sections: list[str] | None = None

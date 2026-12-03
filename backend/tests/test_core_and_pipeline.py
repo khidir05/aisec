@@ -1,0 +1,622 @@
+"""Unit and integration tests for aisec core security, routing, normalizer, and FastAPI lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+os.environ["ENVIRONMENT"] = "test"
+os.environ["RUNNER_MODE"] = "mock"
+os.environ["REDIS_URL"] = ""
+os.environ["ZAP_API_URL"] = "http://127.0.0.1:59999"  # unreachable -> exercises lightweight fallback cleanly
+os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///./test_aisec.db"
+
+from app.core.scope_guard import ScopeGuard, ScopeViolationError
+from app.core.security import REDACTED_MARKER, EphemeralKeyStore, LogRedactor, SecretVault
+from app.core.state_machine import InvalidStateTransitionError, ScanState, assert_transition
+from app.main import app
+from app.orchestrator.logic_router import EndpointCandidate, LogicRouter
+from app.orchestrator.normalizer import ReportNormalizer
+from app.orchestrator.pipeline import ephemeral_store
+from app.runners.burp_adapter import BurpAdapter
+
+
+def test_state_machine_transitions():
+    assert assert_transition(ScanState.START_TESTING, ScanState.PROCESS_TESTING_PHASE_1) == ScanState.PROCESS_TESTING_PHASE_1
+    assert assert_transition(ScanState.PROCESS_TESTING_PHASE_1, ScanState.WAITING_CRUCIAL_KEY) == ScanState.WAITING_CRUCIAL_KEY
+    assert assert_transition(ScanState.WAITING_CRUCIAL_KEY, ScanState.PROCESS_TESTING_CONTINUE) == ScanState.PROCESS_TESTING_CONTINUE
+    assert assert_transition(ScanState.PROCESS_TESTING_CONTINUE, ScanState.SHOW_REPORTING) == ScanState.SHOW_REPORTING
+
+    with pytest.raises(InvalidStateTransitionError):
+        assert_transition(ScanState.START_TESTING, ScanState.COMPLETED)
+
+
+def test_scope_guard_validation_and_clamping():
+    with pytest.raises(ScopeViolationError):
+        ScopeGuard(target_url="http://localhost:3001", authorization_confirmed=False)
+
+    with pytest.raises(ScopeViolationError):
+        ScopeGuard(target_url="ftp://localhost:3001", authorization_confirmed=True)
+
+    guard = ScopeGuard(
+        target_url="http://localhost:3001",
+        allowed_scopes=["localhost:3001", "http://api.local/v1"],
+        authorization_confirmed=True,
+    )
+    assert guard.is_url_in_scope("http://localhost:3001/rest/products/search?q=apple")
+    assert guard.is_url_in_scope("http://api.local/v1/items")
+    assert not guard.is_url_in_scope("https://evil.example.com/steal")
+
+    vus, dur = guard.clamp_k6_params(9999, 9999)
+    assert vus <= 50 and dur <= 60
+    risk, level = guard.clamp_sqlmap_params(3, 5)
+    assert risk == 1 and level == 1
+
+
+@pytest.mark.asyncio
+async def test_secret_vault_ephemeral_wipe_and_redactor():
+    vault = SecretVault(key_material="test-master-secret-key-material")
+    payload = {"username": "alice", "password": "SuperSecretPassword123!", "bearer_token": "tok_live_987654"}
+    encrypted = vault.encrypt_dict(payload)
+    assert "SuperSecretPassword123!" not in encrypted
+    assert vault.decrypt_dict(encrypted) == payload
+
+    store = EphemeralKeyStore(vault=vault)
+    await store.put("scan_test_1", payload)
+    loaded = await store.get("scan_test_1")
+    assert loaded == payload
+    await store.wipe("scan_test_1")
+    assert await store.get("scan_test_1") is None
+
+    redactor = LogRedactor()
+    redactor.register_credentials(payload)
+    raw_log = "Request Authorization: Bearer tok_live_987654 with password=SuperSecretPassword123!"
+    safe_log = redactor.redact_text(raw_log)
+    assert "tok_live_987654" not in safe_log
+    assert "SuperSecretPassword123!" not in safe_log
+    assert REDACTED_MARKER in safe_log
+
+
+def test_logic_router_classifies_get_data_and_auth_wall():
+    guard = ScopeGuard(target_url="http://localhost:3001", authorization_confirmed=True)
+    router = LogicRouter(guard)
+
+    endpoints = [
+        EndpointCandidate(method="GET", url="http://localhost:3001/static/app.js", status_code=200),
+        EndpointCandidate(
+            method="GET",
+            url="http://localhost:3001/rest/products/search?q=juice",
+            status_code=200,
+            response_headers={"content-type": "application/json"},
+        ),
+        EndpointCandidate(
+            method="GET",
+            url="http://localhost:3001/api/admin/users",
+            status_code=401,
+            response_headers={"www-authenticate": "Bearer"},
+        ),
+    ]
+
+    result = router.classify_endpoints(endpoints)
+    sql_urls = [e.url for e in result["sqlmap_targets"]]
+    assert "http://localhost:3001/rest/products/search?q=juice" in sql_urls
+    assert "http://localhost:3001/static/app.js" not in sql_urls
+    assert result["needs_crucial_key"] is True
+    assert result["crucial_key_prompt"]["trigger_endpoints"][0]["status_code"] == 401
+    assert len(result["k6_targets"]) >= 1
+
+
+def test_burp_adapter_har_and_xml_parsing():
+    guard = ScopeGuard(target_url="http://localhost:3001", authorization_confirmed=True)
+    redactor = LogRedactor(["my_secret_cookie"])
+
+    har = json.dumps(
+        {
+            "log": {
+                "entries": [
+                    {
+                        "time": 42,
+                        "request": {
+                            "method": "GET",
+                            "url": "http://localhost:3001/api/orders?id=1",
+                            "headers": [{"name": "Cookie", "value": "session=my_secret_cookie"}],
+                        },
+                        "response": {
+                            "status": 200,
+                            "headers": [{"name": "Content-Type", "value": "application/json"}],
+                            "content": {"text": '{"ok":true}'},
+                        },
+                    },
+                    {
+                        "time": 10,
+                        "request": {"method": "GET", "url": "https://out-of-scope.example/a", "headers": []},
+                        "response": {"status": 200, "headers": [], "content": {"text": ""}},
+                    },
+                ]
+            }
+        }
+    )
+    eps, errs = BurpAdapter.parse_har(har, guard, redactor)
+    assert errs == []
+    assert len(eps) == 1
+    assert "my_secret_cookie" not in json.dumps(eps)
+
+    xml = """<issues><issue>
+      <name>Reflected XSS</name>
+      <host>http://localhost:3001</host>
+      <path>/search</path>
+      <location>q</location>
+      <severity>High</severity>
+      <confidence>Certain</confidence>
+      <issueDetail>Reflected input</issueDetail>
+    </issue></issues>"""
+    x_eps, x_finds, x_errs = BurpAdapter.parse_burp_xml(xml, guard, redactor)
+    assert x_errs == []
+    assert len(x_finds) == 1
+    assert x_finds[0]["severity"] == "HIGH"
+
+
+def test_normalizer_unified_schema_and_redaction():
+    redactor = LogRedactor(["top_secret_jwt"])
+    normalizer = ReportNormalizer(redactor)
+    report = normalizer.build_unified_report(
+        scan_id="scan_123",
+        target_url="http://localhost:3001",
+        raw_findings=[
+            {
+                "source_tool": "sqlmap",
+                "category": "SQL Injection",
+                "severity": "CRITICAL",
+                "title": "SQL Injection on id",
+                "endpoint": "GET http://localhost:3001/items?id=1",
+                "parameter": "id",
+                "raw_tool_output": "Authorization: Bearer top_secret_jwt",
+            }
+        ],
+        raw_endpoints=[
+            {
+                "source_tool": "zap",
+                "method": "GET",
+                "url": "http://localhost:3001/items?id=1",
+                "status_code": 200,
+                "latency_ms": 25,
+                "request_headers": {"Authorization": "Bearer top_secret_jwt"},
+                "tags": ["get_data"],
+            }
+        ],
+        raw_metrics=[
+            {
+                "endpoint": "http://localhost:3001/items?id=1",
+                "vus": 10,
+                "duration_seconds": 10,
+                "total_requests": 100,
+                "rps": 10.0,
+                "p95_latency_ms": 150.0,
+                "avg_latency_ms": 60.0,
+                "error_rate_percent": 0.0,
+                "rate_limited_429_count": 0,
+                "thresholds_passed": True,
+            }
+        ],
+        errors=[],
+        sqlmap_candidate_count=1,
+    )
+    dumped = report.model_dump_json()
+    assert "top_secret_jwt" not in dumped
+    assert report.summary.critical == 1
+    assert report.summary.performance_score == "healthy"
+
+
+def test_end_to_end_scan_pause_crucial_key_and_export(tmp_path):
+    db_file = Path("test_aisec.db")
+    if db_file.exists():
+        db_file.unlink()
+
+    har_with_auth_wall = json.dumps(
+        {
+            "log": {
+                "entries": [
+                    {
+                        "time": 12,
+                        "request": {"method": "GET", "url": "http://127.0.0.1:59998/api/items?cat=books", "headers": []},
+                        "response": {"status": 200, "headers": [{"name": "Content-Type", "value": "application/json"}], "content": {"text": "[]"}},
+                    },
+                    {
+                        "time": 8,
+                        "request": {"method": "GET", "url": "http://127.0.0.1:59998/api/private", "headers": []},
+                        "response": {"status": 401, "headers": [{"name": "WWW-Authenticate", "value": "Bearer"}], "content": {"text": "Unauthorized"}},
+                    },
+                ]
+            }
+        }
+    )
+
+    with TestClient(app) as client:
+        start_resp = client.post(
+            "/api/scans/start",
+            json={
+                "project_name": "E2E Test App",
+                "target_url": "http://127.0.0.1:59998",
+                "allowed_scopes": ["127.0.0.1:59998"],
+                "authorization_confirmed": True,
+                "default_secret_mode": "EPHEMERAL",
+                "scan_config": {
+                    "enable_zap": False,
+                    "enable_sqlmap": True,
+                    "enable_k6": True,
+                    "burp_import_har": har_with_auth_wall,
+                },
+                "pretest_report_config": {
+                    "language": "id",
+                    "format": "pdf",
+                    "sections": ["executive_summary", "vulnerability_findings", "performance_metrics"],
+                    "auto_export": False,
+                    "ai": {
+                        "base_url": "http://127.0.0.1:59997/v1",
+                        "api_key": "",
+                        "model": "llama3.1",
+                    },
+                },
+            },
+        )
+        assert start_resp.status_code == 200
+        scan_id = start_resp.json()["id"]
+
+        # Wait briefly for Phase 1 background task to hit WAITING_CRUCIAL_KEY
+        import time
+
+        state = ""
+        for _ in range(30):
+            r = client.get(f"/api/scans/{scan_id}")
+            state = r.json()["state"]
+            if state == "WAITING_CRUCIAL_KEY":
+                break
+            time.sleep(0.1)
+        assert state == "WAITING_CRUCIAL_KEY"
+
+        # Submit Ephemeral Crucial Key
+        key_resp = client.post(
+            f"/api/scans/{scan_id}/crucial-key",
+            json={
+                "mode": "EPHEMERAL",
+                "skip": False,
+                "credentials": {"bearer_token": "ephemeral_secret_token_xyz_999"},
+            },
+        )
+        assert key_resp.status_code == 200
+
+        # Wait for Phase 2 -> SHOW_REPORTING
+        for _ in range(40):
+            r = client.get(f"/api/scans/{scan_id}")
+            state = r.json()["state"]
+            if state == "SHOW_REPORTING":
+                break
+            time.sleep(0.1)
+        assert state == "SHOW_REPORTING"
+
+        # Verify ephemeral key was wiped
+        assert asyncio.run(ephemeral_store.get(scan_id)) is None
+
+        # Verify secret never leaked into logs or report
+        logs_resp = client.get(f"/api/scans/{scan_id}/logs")
+        assert "ephemeral_secret_token_xyz_999" not in logs_resp.text
+
+        report_resp = client.get(f"/api/scans/{scan_id}/report")
+        assert report_resp.status_code == 200
+        assert "ephemeral_secret_token_xyz_999" not in report_resp.text
+
+        # Trigger PDF export (uses deterministic fallback when local AI endpoint is offline)
+        export_resp = client.post(f"/api/scans/{scan_id}/export", json={"format": "pdf"})
+        assert export_resp.status_code == 200
+        doc_id = export_resp.json()["id"]
+
+        dl_resp = client.get(f"/api/scans/{scan_id}/documents/{doc_id}/download")
+        assert dl_resp.status_code == 200
+        assert dl_resp.headers["content-type"] == "application/pdf"
+
+        # Test DOCX export as well
+        docx_resp = client.post(f"/api/scans/{scan_id}/export", json={"format": "docx"})
+        assert docx_resp.status_code == 200
+        docx_dl = client.get(f"/api/scans/{scan_id}/documents/{docx_resp.json()['id']}/download")
+        assert docx_dl.status_code == 200
+
+    if db_file.exists():
+        db_file.unlink()
+
+
+def test_live_local_http_target_and_persistent_key_reuse():
+    """Spin up a live local HTTP server to verify ZapRunner discovery, 401 pause, Persistent key, and Repeater."""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class MockAppHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/":
+                body = b'<html><body><a href="/api/products?category=drinks">Products</a><a href="/api/admin">Admin</a></body></html>'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.startswith("/api/products"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'[{"id": 1, "name": "Cola"}]')
+            elif self.path == "/api/admin":
+                auth = self.headers.get("Authorization", "")
+                if auth == "Bearer real_live_token_abc":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"admin": true}')
+                else:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", "Bearer")
+                    self.end_headers()
+                    self.wfile.write(b"Unauthorized")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockAppHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    db_file = Path("test_aisec.db")
+    if db_file.exists():
+        db_file.unlink()
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with TestClient(app) as client:
+            start_resp = client.post(
+                "/api/scans/start",
+                json={
+                    "project_name": "Live Local Target",
+                    "target_url": base_url,
+                    "allowed_scopes": [f"127.0.0.1:{port}"],
+                    "authorization_confirmed": True,
+                    "default_secret_mode": "PERSISTENT",
+                    "scan_config": {
+                        "enable_zap": True,
+                        "enable_sqlmap": True,
+                        "enable_k6": True,
+                    },
+                },
+            )
+            assert start_resp.status_code == 200
+            scan_data = start_resp.json()
+            scan_id = scan_data["id"]
+            project_id = scan_data["project_id"]
+
+            state = ""
+            for _ in range(40):
+                r = client.get(f"/api/scans/{scan_id}")
+                state = r.json()["state"]
+                if state == "WAITING_CRUCIAL_KEY":
+                    break
+                time.sleep(0.1)
+            assert state == "WAITING_CRUCIAL_KEY"
+
+            key_resp = client.post(
+                f"/api/scans/{scan_id}/crucial-key",
+                json={
+                    "mode": "PERSISTENT",
+                    "label": "Admin JWT",
+                    "skip": False,
+                    "credentials": {"bearer_token": "real_live_token_abc"},
+                },
+            )
+            assert key_resp.status_code == 200
+
+            for _ in range(40):
+                r = client.get(f"/api/scans/{scan_id}")
+                state = r.json()["state"]
+                if state == "SHOW_REPORTING":
+                    break
+                time.sleep(0.1)
+            assert state == "SHOW_REPORTING"
+
+            report = client.get(f"/api/scans/{scan_id}/report").json()
+            assert report["summary"]["sqlmap_candidates"] >= 1
+            assert report["summary"]["total_endpoints"] >= 3
+            assert "real_live_token_abc" not in json.dumps(report)
+
+            creds_list = client.get(f"/api/projects/{project_id}/credentials").json()
+            assert len(creds_list) >= 1
+            assert creds_list[0]["label"] == "Admin JWT"
+
+            # Verify Repeater workbench replays live HTTP request
+            rep_resp = client.post(
+                "/api/tools/repeater",
+                json={
+                    "method": "GET",
+                    "url": f"{base_url}/api/products?category=drinks",
+                    "headers": {},
+                    "body": "",
+                },
+            )
+            assert rep_resp.status_code == 200
+            assert rep_resp.json()["status_code"] == 200
+            assert "Cola" in rep_resp.json()["body"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        if db_file.exists():
+            db_file.unlink()
+
+
+def test_auto_login_exchange_and_repeater_scope_guard():
+    """Verify Crucial Key username/password exchange against POST /api/login and Repeater scope enforcement."""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class AuthAppHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b'<a href="/api/admin">Admin</a>')
+            elif self.path == "/api/admin":
+                auth = self.headers.get("Authorization", "")
+                if auth == "Bearer jwt_from_login_999":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok": true}')
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):  # noqa: N802
+            if self.path == "/api/login":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                data = json.loads(raw)
+                if data.get("email") == "sec@local" and data.get("password") == "MyLoginPass!":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Set-Cookie", "sid=cookie_from_login_888; Path=/")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"authentication": {"token": "jwt_from_login_999"}}).encode("utf-8"))
+                    return
+                self.send_response(401)
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), AuthAppHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    db_file = Path("test_aisec.db")
+    if db_file.exists():
+        db_file.unlink()
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with TestClient(app) as client:
+            start_resp = client.post(
+                "/api/scans/start",
+                json={
+                    "project_name": "Auto Login App",
+                    "target_url": base_url,
+                    "allowed_scopes": [f"127.0.0.1:{port}"],
+                    "authorization_confirmed": True,
+                    "default_secret_mode": "EPHEMERAL",
+                    "scan_config": {"enable_zap": True, "enable_sqlmap": False, "enable_k6": False},
+                },
+            )
+            assert start_resp.status_code == 200
+            scan_id = start_resp.json()["id"]
+
+            state = ""
+            for _ in range(40):
+                state = client.get(f"/api/scans/{scan_id}").json()["state"]
+                if state == "WAITING_CRUCIAL_KEY":
+                    break
+                time.sleep(0.1)
+            assert state == "WAITING_CRUCIAL_KEY"
+
+            res = client.post(
+                f"/api/scans/{scan_id}/crucial-key",
+                json={
+                    "mode": "EPHEMERAL",
+                    "skip": False,
+                    "credentials": {
+                        "username": "sec@local",
+                        "password": "MyLoginPass!",
+                        "login_endpoint": f"{base_url}/api/login",
+                        "username_field": "email",
+                        "password_field": "password",
+                        "login_mode": "json",
+                    },
+                },
+            )
+            assert res.status_code == 200
+
+            for _ in range(40):
+                state = client.get(f"/api/scans/{scan_id}").json()["state"]
+                if state == "SHOW_REPORTING":
+                    break
+                time.sleep(0.1)
+            assert state == "SHOW_REPORTING"
+
+            logs_text = client.get(f"/api/scans/{scan_id}/logs").text
+            assert "Login exchange succeeded" in logs_text
+            assert "MyLoginPass!" not in logs_text
+            assert "jwt_from_login_999" not in logs_text
+            assert "cookie_from_login_888" not in logs_text
+
+            # Repeater scope guard blocks out-of-scope URL when scan_id is supplied
+            blocked = client.post(
+                "/api/tools/repeater",
+                json={"scan_id": scan_id, "method": "GET", "url": "https://evil.example.com/steal", "headers": {}, "body": ""},
+            )
+            assert blocked.status_code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+        if db_file.exists():
+            db_file.unlink()
+
+
+def test_optional_admin_token_middleware():
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    orig = settings.AISEC_ADMIN_TOKEN
+    settings.AISEC_ADMIN_TOKEN = "secret-admin-tok"
+    try:
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+            assert client.get("/api/scans").status_code == 401
+            assert client.get("/api/scans", headers={"X-AISec-Token": "wrong"}).status_code == 401
+            assert client.get("/api/scans", headers={"X-AISec-Token": "secret-admin-tok"}).status_code == 200
+    finally:
+        settings.AISEC_ADMIN_TOKEN = orig
+
+
+def test_alembic_upgrade_sqlite(tmp_path):
+    import subprocess
+    import sys
+
+    db_path = tmp_path / "alembic_test.db"
+    env = os.environ.copy()
+    env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+    proc = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert db_path.exists()
+
+
+def test_proxy_status_endpoint():
+    with TestClient(app) as client:
+        resp = client.get("/api/proxy/status")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "online" in body
+        assert body["proxy_port"] == 17488

@@ -1,0 +1,519 @@
+"""Orchestrator pipeline driving Phase 1, Crucial Key pause/resume, Phase 2, Normalization, and AI Export."""
+
+from __future__ import annotations
+
+import base64
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import delete, select
+
+from app.ai.exporters import export_docx_file, export_markdown_file, export_pdf_file
+from app.ai.report_builder import ReportBuilder
+from app.core.auth_exchange import exchange_login_credentials
+from app.core.events import event_hub
+from app.core.scope_guard import ScopeGuard
+from app.core.security import EphemeralKeyStore, LogRedactor, SecretVault
+from app.core.state_machine import ScanState, assert_transition
+from app.db.session import get_session_factory
+from app.models.entities import AppSettings, Finding, NetworkEvent, ProjectCredential, ReportDocument, ScanJob, ScanLog
+from app.orchestrator.logic_router import EndpointCandidate, LogicRouter
+from app.orchestrator.normalizer import ReportNormalizer
+from app.runners.burp_adapter import BurpAdapter
+from app.runners.k6_runner import K6Runner
+from app.runners.proxy_adapter import ProxyAdapter
+from app.runners.sqlmap_runner import SqlmapRunner
+from app.runners.zap_runner import ZapRunner
+from app.schemas.finding import PretestReportConfigSchema, ReportFormat, UnifiedReportSchema
+
+ephemeral_store = EphemeralKeyStore()
+
+
+def _build_auth_materials(creds: dict[str, Any] | None) -> tuple[dict[str, str], str | None]:
+    if not creds:
+        return {}, None
+    headers: dict[str, str] = {}
+    for k, v in (creds.get("custom_headers") or {}).items():
+        if k and v:
+            headers[str(k)] = str(v)
+
+    bearer = creds.get("bearer_token")
+    if bearer:
+        token_str = str(bearer).strip()
+        headers["Authorization"] = token_str if token_str.lower().startswith("bearer ") else f"Bearer {token_str}"
+    elif creds.get("username") and creds.get("password"):
+        raw = f"{creds['username']}:{creds['password']}".encode("utf-8")
+        headers["Authorization"] = f"Basic {base64.b64encode(raw).decode('ascii')}"
+
+    cookie = creds.get("cookie")
+    if cookie:
+        headers["Cookie"] = str(cookie)
+    return headers, str(cookie) if cookie else None
+
+
+async def _append_log(scan_id: str, phase: str, level: str, source: str, message: str, redactor: LogRedactor) -> None:
+    safe_msg = redactor.redact_text(message)
+    factory = get_session_factory()
+    async with factory() as db:
+        db.add(ScanLog(scan_id=scan_id, phase=phase, level=level, source=source, message=safe_msg))
+        await db.commit()
+    await event_hub.publish(
+        scan_id,
+        {
+            "type": "log",
+            "phase": phase,
+            "level": level,
+            "source": source,
+            "message": safe_msg,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
+async def run_phase_1(scan_id: str) -> None:
+    factory = get_session_factory()
+    redactor = LogRedactor()
+
+    async with factory() as db:
+        job = await db.get(ScanJob, scan_id)
+        if not job:
+            return
+        if job.state == ScanState.CANCELLED.value:
+            return
+
+        job.state = assert_transition(ScanState(job.state), ScanState.PROCESS_TESTING_PHASE_1).value
+        await db.commit()
+
+        target_url = job.target_url
+        allowed_scopes = job.allowed_scopes or []
+        scan_cfg = job.scan_config or {}
+        reuse_cred_id = job.persistent_credential_id
+
+    await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.PROCESS_TESTING_PHASE_1.value})
+    await _append_log(scan_id, ScanState.PROCESS_TESTING_PHASE_1.value, "INFO", "orchestrator", f"Phase 1 started for {target_url}", redactor)
+
+    try:
+        scope_guard = ScopeGuard(target_url=target_url, allowed_scopes=allowed_scopes, authorization_confirmed=True)
+
+        async def log_sink(level: str, source: str, msg: str) -> None:
+            await _append_log(scan_id, ScanState.PROCESS_TESTING_PHASE_1.value, level, source, msg, redactor)
+
+        raw_endpoints: list[dict[str, Any]] = []
+        raw_findings: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        if scan_cfg.get("enable_zap", True):
+            zap = ZapRunner(redactor=redactor, log_sink=log_sink)
+            zap_res = await zap.run_discovery(scope_guard=scope_guard, enable_ajax_spider=scan_cfg.get("enable_ajax_spider", True))
+            raw_endpoints.extend(zap_res.endpoints)
+            raw_findings.extend(zap_res.findings)
+            errors.extend(zap_res.errors)
+
+        if scan_cfg.get("burp_import_har") or scan_cfg.get("burp_import_xml"):
+            burp = BurpAdapter(redactor=redactor, log_sink=log_sink)
+            burp_res = await burp.run(
+                scope_guard=scope_guard,
+                har_content=scan_cfg.get("burp_import_har"),
+                xml_content=scan_cfg.get("burp_import_xml"),
+            )
+            raw_endpoints.extend(burp_res.endpoints)
+            raw_findings.extend(burp_res.findings)
+            errors.extend(burp_res.errors)
+
+        if scan_cfg.get("enable_proxy_capture", True):
+            proxy_adapter = ProxyAdapter(redactor=redactor, log_sink=log_sink)
+            await proxy_adapter.sync_scope(scope_guard.allowed_scopes, recording=True)
+            proxy_res = await proxy_adapter.run(scope_guard=scope_guard)
+            raw_endpoints.extend(proxy_res.endpoints)
+
+        candidates = [
+            EndpointCandidate(
+                method=ep.get("method", "GET"),
+                url=ep.get("url", target_url),
+                status_code=int(ep.get("status_code", 200) or 200),
+                latency_ms=int(ep.get("latency_ms", 0) or 0),
+                source_tool=ep.get("source_tool", "zap"),
+                request_headers=ep.get("request_headers") or {},
+                request_body=ep.get("request_body", ""),
+                response_headers=ep.get("response_headers") or {},
+                response_snippet=ep.get("response_snippet", ""),
+                tags=list(ep.get("tags") or []),
+            )
+            for ep in raw_endpoints
+        ]
+
+        router = LogicRouter(scope_guard)
+        routing = router.classify_endpoints(candidates)
+
+        sqlmap_targets = [
+            {"method": ep.method, "url": ep.url, "request_body": ep.request_body}
+            for ep in routing["sqlmap_targets"]
+        ]
+        k6_targets = [
+            {"method": ep.method, "url": ep.url}
+            for ep in routing["k6_targets"]
+        ]
+
+        # Sync tags back onto raw_endpoints
+        for raw_ep, cand in zip(raw_endpoints, candidates):
+            raw_ep["tags"] = cand.tags
+
+        await _append_log(
+            scan_id,
+            ScanState.PROCESS_TESTING_PHASE_1.value,
+            "INFO",
+            "logic_router",
+            f"LogicRouter classified {len(raw_endpoints)} endpoints: {len(sqlmap_targets)} sqlmap candidate(s), {len(k6_targets)} k6 target(s).",
+            redactor,
+        )
+
+        needs_key = bool(routing["needs_crucial_key"]) and not bool(reuse_cred_id)
+
+        async with factory() as db:
+            job = await db.get(ScanJob, scan_id)
+            if not job or job.state == ScanState.CANCELLED.value:
+                return
+
+            job.phase1_context = {
+                "raw_endpoints": raw_endpoints,
+                "raw_findings": raw_findings,
+                "errors": errors,
+                "sqlmap_targets": sqlmap_targets,
+                "k6_targets": k6_targets,
+            }
+
+            if needs_key:
+                job.state = assert_transition(ScanState(job.state), ScanState.WAITING_CRUCIAL_KEY).value
+                job.crucial_key_prompt = routing["crucial_key_prompt"]
+                await db.commit()
+                await _append_log(
+                    scan_id,
+                    ScanState.WAITING_CRUCIAL_KEY.value,
+                    "WARN",
+                    "orchestrator",
+                    "Authentication wall detected. Paused in WAITING_CRUCIAL_KEY for user input.",
+                    redactor,
+                )
+                await event_hub.publish(
+                    scan_id,
+                    {
+                        "type": "state_change",
+                        "state": ScanState.WAITING_CRUCIAL_KEY.value,
+                        "crucial_key_prompt": routing["crucial_key_prompt"],
+                    },
+                )
+                return
+
+            job.state = assert_transition(ScanState(job.state), ScanState.PROCESS_TESTING_CONTINUE).value
+            await db.commit()
+
+        await run_phase_2(scan_id)
+    except Exception as exc:
+        async with factory() as db:
+            job = await db.get(ScanJob, scan_id)
+            if job and job.state not in {ScanState.FAILED.value, ScanState.CANCELLED.value}:
+                job.state = ScanState.FAILED.value
+                job.error_message = str(exc)
+                await db.commit()
+        await _append_log(scan_id, ScanState.FAILED.value, "ERROR", "orchestrator", f"Phase 1 failed: {exc}", redactor)
+        await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.FAILED.value, "error": str(exc)})
+
+
+async def run_phase_2(scan_id: str) -> None:
+    factory = get_session_factory()
+    redactor = LogRedactor()
+    secret_mode = "NONE"
+
+    async with factory() as db:
+        job = await db.get(ScanJob, scan_id)
+        if not job or job.state == ScanState.CANCELLED.value:
+            return
+        target_url = job.target_url
+        allowed_scopes = job.allowed_scopes or []
+        scan_cfg = job.scan_config or {}
+        phase1_ctx = job.phase1_context or {}
+        secret_mode = job.secret_mode or "NONE"
+        cred_id = job.persistent_credential_id
+        pretest_cfg = job.pretest_report_config or {}
+
+    creds: dict[str, Any] | None = None
+    try:
+        if secret_mode == "EPHEMERAL":
+            creds = await ephemeral_store.get(scan_id)
+        elif cred_id:
+            async with factory() as db:
+                cred_row = await db.get(ProjectCredential, cred_id)
+                if cred_row:
+                    creds = SecretVault().decrypt_dict(cred_row.encrypted_payload)
+
+        if creds:
+            redactor.register_credentials(creds)
+
+        scope_guard = ScopeGuard(target_url=target_url, allowed_scopes=allowed_scopes, authorization_confirmed=True)
+
+        # Auto-login exchange if username/password + login_endpoint supplied without explicit token/cookie
+        if (
+            creds
+            and creds.get("username")
+            and creds.get("password")
+            and creds.get("login_endpoint")
+            and creds.get("login_mode", "auto") != "basic"
+            and not creds.get("bearer_token")
+            and not creds.get("cookie")
+        ):
+            ex_res = await exchange_login_credentials(
+                login_url=str(creds["login_endpoint"]),
+                username=str(creds["username"]),
+                password=str(creds["password"]),
+                scope_guard=scope_guard,
+                redactor=redactor,
+                username_field=str(creds.get("username_field", "username")),
+                password_field=str(creds.get("password_field", "password")),
+                login_mode=str(creds.get("login_mode", "auto")),
+            )
+            if ex_res.get("ok"):
+                creds = dict(creds)
+                if ex_res.get("bearer_token"):
+                    creds["bearer_token"] = ex_res["bearer_token"]
+                if ex_res.get("cookie"):
+                    creds["cookie"] = ex_res["cookie"]
+                redactor.register_credentials(creds)
+                await _append_log(
+                    scan_id,
+                    ScanState.PROCESS_TESTING_CONTINUE.value,
+                    "INFO",
+                    "auth_exchange",
+                    f"Login exchange succeeded at {creds['login_endpoint']} (HTTP {ex_res.get('status_code')}).",
+                    redactor,
+                )
+            else:
+                await _append_log(
+                    scan_id,
+                    ScanState.PROCESS_TESTING_CONTINUE.value,
+                    "WARN",
+                    "auth_exchange",
+                    f"Login exchange failed ({ex_res.get('error')}); falling back to Basic auth header.",
+                    redactor,
+                )
+
+        auth_headers, cookie_str = _build_auth_materials(creds)
+
+        await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.PROCESS_TESTING_CONTINUE.value})
+        await _append_log(
+            scan_id,
+            ScanState.PROCESS_TESTING_CONTINUE.value,
+            "INFO",
+            "orchestrator",
+            f"Phase 2 (Continue) started (auth={'present' if creds else 'none'}, mode={secret_mode}).",
+            redactor,
+        )
+
+        async def log_sink(level: str, source: str, msg: str) -> None:
+            await _append_log(scan_id, ScanState.PROCESS_TESTING_CONTINUE.value, level, source, msg, redactor)
+
+        all_findings: list[dict[str, Any]] = list(phase1_ctx.get("raw_findings") or [])
+        all_endpoints: list[dict[str, Any]] = list(phase1_ctx.get("raw_endpoints") or [])
+        all_errors: list[str] = list(phase1_ctx.get("errors") or [])
+        all_metrics: list[dict[str, Any]] = []
+
+        if scan_cfg.get("enable_zap", True):
+            zap = ZapRunner(redactor=redactor, log_sink=log_sink)
+            zap_p2 = await zap.run_active_scan(scope_guard=scope_guard, auth_headers=auth_headers)
+            all_findings.extend(zap_p2.findings)
+            all_endpoints.extend(zap_p2.endpoints)
+            all_errors.extend(zap_p2.errors)
+
+        sqlmap_targets = list(phase1_ctx.get("sqlmap_targets") or [])
+        if scan_cfg.get("enable_sqlmap", True):
+            sqlmap = SqlmapRunner(redactor=redactor, log_sink=log_sink)
+            sql_res = await sqlmap.run(
+                scope_guard=scope_guard,
+                targets=sqlmap_targets,
+                auth_headers=auth_headers,
+                cookie=cookie_str,
+                risk=int(scan_cfg.get("sqlmap_risk", 1)),
+                level=int(scan_cfg.get("sqlmap_level", 1)),
+            )
+            all_findings.extend(sql_res.findings)
+            all_errors.extend(sql_res.errors)
+
+        k6_targets = list(phase1_ctx.get("k6_targets") or [{"method": "GET", "url": target_url}])
+        if scan_cfg.get("enable_k6", True):
+            k6 = K6Runner(redactor=redactor, log_sink=log_sink)
+            k6_res = await k6.run(
+                scope_guard=scope_guard,
+                targets=k6_targets,
+                vus=int(scan_cfg.get("k6_vus", 15)),
+                duration_seconds=int(scan_cfg.get("k6_duration_seconds", 15)),
+                auth_headers=auth_headers,
+            )
+            all_findings.extend(k6_res.findings)
+            all_metrics.extend(k6_res.metrics)
+            all_errors.extend(k6_res.errors)
+
+        normalizer = ReportNormalizer(redactor=redactor)
+        unified = normalizer.build_unified_report(
+            scan_id=scan_id,
+            target_url=target_url,
+            raw_findings=all_findings,
+            raw_endpoints=all_endpoints,
+            raw_metrics=all_metrics,
+            errors=all_errors,
+            sqlmap_candidate_count=len(sqlmap_targets),
+        )
+        unified_dict = unified.model_dump(mode="json")
+
+        async with factory() as db:
+            job = await db.get(ScanJob, scan_id)
+            if not job or job.state == ScanState.CANCELLED.value:
+                return
+
+            await db.execute(delete(Finding).where(Finding.scan_id == scan_id))
+            await db.execute(delete(NetworkEvent).where(NetworkEvent.scan_id == scan_id))
+
+            for f in unified.findings:
+                db.add(
+                    Finding(
+                        scan_id=scan_id,
+                        finding_code=f.id,
+                        source_tool=f.source_tool,
+                        category=f.category,
+                        severity=f.severity.value,
+                        title=f.title,
+                        endpoint=f.endpoint,
+                        parameter=f.parameter,
+                        description=f.description,
+                        remediation=f.remediation,
+                        evidence=f.evidence,
+                        raw_tool_output=f.raw_tool_output,
+                    )
+                )
+
+            for ep in unified.endpoints:
+                db.add(
+                    NetworkEvent(
+                        scan_id=scan_id,
+                        source_tool=ep.source_tool,
+                        method=ep.method,
+                        url=ep.url,
+                        status_code=ep.status_code,
+                        latency_ms=ep.latency_ms,
+                        request_headers=ep.request_headers,
+                        request_body=ep.request_body,
+                        response_headers=ep.response_headers,
+                        response_snippet=ep.response_snippet,
+                        tags=ep.tags,
+                    )
+                )
+
+            job.unified_report = unified_dict
+            job.state = assert_transition(ScanState(job.state), ScanState.SHOW_REPORTING).value
+            job.finished_at = datetime.now(timezone.utc)
+            await db.commit()
+
+        await _append_log(
+            scan_id,
+            ScanState.SHOW_REPORTING.value,
+            "INFO",
+            "normalizer",
+            f"Unified report ready ({len(unified.findings)} findings, {len(unified.endpoints)} endpoints).",
+            redactor,
+        )
+        await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.SHOW_REPORTING.value})
+
+        if pretest_cfg.get("auto_export"):
+            await export_scan_document(scan_id=scan_id, override_config=None)
+
+    except Exception as exc:
+        async with factory() as db:
+            job = await db.get(ScanJob, scan_id)
+            if job and job.state not in {ScanState.FAILED.value, ScanState.CANCELLED.value}:
+                job.state = ScanState.FAILED.value
+                job.error_message = str(exc)
+                await db.commit()
+        await _append_log(scan_id, ScanState.FAILED.value, "ERROR", "orchestrator", f"Phase 2 failed: {exc}", redactor)
+        await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.FAILED.value, "error": str(exc)})
+    finally:
+        # Strict Ephemeral wipe guarantee regardless of outcome
+        if secret_mode == "EPHEMERAL":
+            await ephemeral_store.wipe(scan_id)
+            creds = None
+            await _append_log(
+                scan_id,
+                ScanState.SHOW_REPORTING.value,
+                "INFO",
+                "security",
+                "Ephemeral Crucial Key wiped from memory and temporary store.",
+                redactor,
+            )
+
+
+async def export_scan_document(scan_id: str, override_config: dict[str, Any] | None = None) -> ReportDocument:
+    factory = get_session_factory()
+    redactor = LogRedactor()
+
+    async with factory() as db:
+        job = await db.get(ScanJob, scan_id)
+        if not job or not job.unified_report:
+            raise ValueError("Scan report is not available for export yet.")
+
+        merged_cfg = dict(job.pretest_report_config or {})
+        if override_config:
+            for k, v in override_config.items():
+                if v is not None:
+                    merged_cfg[k] = v
+
+        pretest = PretestReportConfigSchema(**merged_cfg)
+        if not pretest.ai.api_key:
+            app_cfg = await db.get(AppSettings, 1)
+            if app_cfg and app_cfg.ai_api_key_encrypted:
+                decrypted = SecretVault().decrypt_dict(app_cfg.ai_api_key_encrypted)
+                pretest.ai.api_key = decrypted.get("api_key", "")
+        if pretest.ai.api_key:
+            redactor.register(pretest.ai.api_key)
+        unified = UnifiedReportSchema(**job.unified_report)
+
+        if job.state == ScanState.SHOW_REPORTING.value:
+            job.state = assert_transition(ScanState(job.state), ScanState.EXPORT_REPORTING_INTO_DOCUMENT).value
+            await db.commit()
+
+    await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.EXPORT_REPORTING_INTO_DOCUMENT.value})
+    builder = ReportBuilder(redactor=redactor)
+    markdown_text, used_ai = await builder.build_markdown(unified, pretest)
+
+    async with factory() as db:
+        doc = ReportDocument(
+            scan_id=scan_id,
+            format=pretest.format.value,
+            language=pretest.language,
+            ai_endpoint=pretest.ai.base_url if used_ai else "deterministic-fallback",
+            ai_model=pretest.ai.model if used_ai else "none",
+            content_markdown=markdown_text,
+        )
+        db.add(doc)
+        await db.flush()
+
+        if pretest.format == ReportFormat.PDF:
+            path = export_pdf_file(doc.id, markdown_text)
+        elif pretest.format == ReportFormat.DOCX:
+            path = export_docx_file(doc.id, markdown_text)
+        else:
+            path = export_markdown_file(doc.id, markdown_text)
+
+        doc.file_path = str(path)
+        job = await db.get(ScanJob, scan_id)
+        if job and job.state == ScanState.EXPORT_REPORTING_INTO_DOCUMENT.value:
+            job.state = assert_transition(ScanState(job.state), ScanState.COMPLETED).value
+        await db.commit()
+        await db.refresh(doc)
+
+    await _append_log(
+        scan_id,
+        ScanState.COMPLETED.value,
+        "INFO",
+        "exporter",
+        f"Exported {pretest.format.value} document ({doc.id}) using {'AI endpoint' if used_ai else 'grounded fallback'}.",
+        redactor,
+    )
+    await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.COMPLETED.value, "document_id": doc.id})
+    return doc

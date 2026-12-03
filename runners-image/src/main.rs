@@ -1,0 +1,303 @@
+//! aisec-runners: Rust Axum service orchestrating k6, sqlmap, fast HTTP discovery, and HAR/XML parsing.
+
+mod scanner;
+mod security;
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::HashMap, env, process::Stdio, sync::Arc, time::Duration};
+use subtle::ConstantTimeEq;
+use tempfile::TempDir;
+use tokio::{net::TcpListener, process::Command, time::timeout};
+use zeroize::Zeroize;
+
+use crate::scanner::{parse_traffic, run_discover, DiscoverRequest, ParseTrafficRequest};
+use crate::security::redact_text;
+
+#[derive(Clone)]
+struct AppConfig {
+    runner_token: String,
+    max_k6_duration: u64,
+    max_sqlmap_risk: u8,
+    max_sqlmap_level: u8,
+}
+
+#[derive(Debug, Deserialize)]
+struct K6RunRequest {
+    script_js: String,
+    #[serde(default = "default_timeout")]
+    timeout_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlmapRunRequest {
+    target_url: String,
+    #[serde(default = "default_method")]
+    method: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    cookie: Option<String>,
+    data: Option<String>,
+    #[serde(default = "default_one")]
+    risk: u8,
+    #[serde(default = "default_one")]
+    level: u8,
+    #[serde(default = "default_timeout")]
+    timeout_seconds: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ExecResponse {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<Value>,
+}
+
+fn default_timeout() -> u64 {
+    120
+}
+fn default_method() -> String {
+    "GET".to_string()
+}
+fn default_one() -> u8 {
+    1
+}
+
+fn verify_token(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let supplied = headers
+        .get("x-runner-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if supplied.as_bytes().len() != expected.as_bytes().len() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if supplied.as_bytes().ct_eq(expected.as_bytes()).into() {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok", "engine": "rust" }))
+}
+
+async fn run_k6(
+    State(cfg): State<Arc<AppConfig>>,
+    headers: HeaderMap,
+    Json(req): Json<K6RunRequest>,
+) -> Result<Json<ExecResponse>, StatusCode> {
+    verify_token(&headers, &cfg.runner_token)?;
+
+    let Ok(tmp_dir) = TempDir::new() else {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let script_path = tmp_dir.path().join("script.js");
+    let summary_path = tmp_dir.path().join("summary.json");
+    if tokio::fs::write(&script_path, req.script_js.as_bytes()).await.is_err() {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    let max_wait = req.timeout_seconds.min(cfg.max_k6_duration + 30).clamp(5, 300);
+    let mut cmd = Command::new("k6");
+    cmd.arg("run")
+        .arg("--no-color")
+        .arg("--summary-export")
+        .arg(&summary_path)
+        .arg(&script_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = match timeout(Duration::from_secs(max_wait), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            return Ok(Json(ExecResponse {
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: format!("Failed to spawn k6: {e}"),
+                summary: Some(json!({})),
+            }))
+        }
+        Err(_) => {
+            return Ok(Json(ExecResponse {
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: "k6 execution timed out".to_string(),
+                summary: Some(json!({})),
+            }))
+        }
+    };
+
+    let summary_val = match tokio::fs::read_to_string(&summary_path).await {
+        Ok(raw) => serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({})),
+        Err(_) => json!({}),
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    Ok(Json(ExecResponse {
+        exit_code: output.status.code().unwrap_or(-1),
+        stdout: stdout.chars().rev().take(15000).collect::<String>().chars().rev().collect(),
+        stderr: stderr.chars().rev().take(8000).collect::<String>().chars().rev().collect(),
+        summary: Some(summary_val),
+    }))
+}
+
+async fn run_sqlmap(
+    State(cfg): State<Arc<AppConfig>>,
+    headers: HeaderMap,
+    Json(mut req): Json<SqlmapRunRequest>,
+) -> Result<Json<ExecResponse>, StatusCode> {
+    verify_token(&headers, &cfg.runner_token)?;
+
+    let Ok(tmp_dir) = TempDir::new() else {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let bounded_risk = req.risk.clamp(1, cfg.max_sqlmap_risk);
+    let bounded_level = req.level.clamp(1, cfg.max_sqlmap_level);
+
+    let mut secrets: Vec<String> = req.headers.values().cloned().collect();
+    if let Some(c) = &req.cookie {
+        secrets.push(c.clone());
+    }
+
+    let mut cmd = Command::new("sqlmap");
+    cmd.arg("-u")
+        .arg(&req.target_url)
+        .arg("--batch")
+        .arg("--disable-coloring")
+        .arg("--risk")
+        .arg(bounded_risk.to_string())
+        .arg("--level")
+        .arg(bounded_level.to_string())
+        .arg("--output-dir")
+        .arg(tmp_dir.path())
+        .arg("--timeout")
+        .arg("15")
+        .arg("--retries")
+        .arg("1")
+        .arg("--threads")
+        .arg("2")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if req.method.to_uppercase() != "GET" {
+        cmd.arg("--method").arg(req.method.to_uppercase());
+    }
+    if let Some(data) = &req.data {
+        cmd.arg("--data").arg(data);
+    }
+    if let Some(cookie) = &req.cookie {
+        cmd.arg("--cookie").arg(cookie);
+    }
+    for (k, v) in &req.headers {
+        if k.to_lowercase() != "cookie" {
+            cmd.arg("--header").arg(format!("{k}: {v}"));
+        }
+    }
+
+    let max_wait = req.timeout_seconds.clamp(10, 300);
+    let result = timeout(Duration::from_secs(max_wait), cmd.output()).await;
+
+    // Zeroize sensitive buffers immediately after process launch/completion
+    if let Some(ref mut c) = req.cookie {
+        c.zeroize();
+    }
+    for v in req.headers.values_mut() {
+        v.zeroize();
+    }
+
+    let resp = match result {
+        Ok(Ok(out)) => {
+            let stdout_raw = String::from_utf8_lossy(&out.stdout);
+            let stderr_raw = String::from_utf8_lossy(&out.stderr);
+            let safe_stdout = redact_text(&stdout_raw, &secrets);
+            let safe_stderr = redact_text(&stderr_raw, &secrets);
+            ExecResponse {
+                exit_code: out.status.code().unwrap_or(-1),
+                stdout: safe_stdout.chars().rev().take(20000).collect::<String>().chars().rev().collect(),
+                stderr: safe_stderr.chars().rev().take(8000).collect::<String>().chars().rev().collect(),
+                summary: None,
+            }
+        }
+        Ok(Err(e)) => ExecResponse {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: format!("Failed to spawn sqlmap: {e}"),
+            summary: None,
+        },
+        Err(_) => ExecResponse {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: "sqlmap execution timed out".to_string(),
+            summary: None,
+        },
+    };
+
+    for s in &mut secrets {
+        s.zeroize();
+    }
+    Ok(Json(resp))
+}
+
+async fn discover_endpoint(
+    State(cfg): State<Arc<AppConfig>>,
+    headers: HeaderMap,
+    Json(req): Json<DiscoverRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_token(&headers, &cfg.runner_token)?;
+    let res = run_discover(req).await;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
+async fn parse_traffic_endpoint(
+    State(cfg): State<Arc<AppConfig>>,
+    headers: HeaderMap,
+    Json(req): Json<ParseTrafficRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_token(&headers, &cfg.runner_token)?;
+    let res = parse_traffic(req);
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
+#[tokio::main]
+async fn main() {
+    let cfg = Arc::new(AppConfig {
+        runner_token: env::var("AISEC_RUNNER_TOKEN").unwrap_or_default(),
+        max_k6_duration: env::var("AISEC_MAX_K6_DURATION_SECONDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60),
+        max_sqlmap_risk: env::var("AISEC_MAX_SQLMAP_RISK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1),
+        max_sqlmap_level: env::var("AISEC_MAX_SQLMAP_LEVEL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1),
+    });
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/run/k6", post(run_k6))
+        .route("/run/sqlmap", post(run_sqlmap))
+        .route("/run/discover", post(discover_endpoint))
+        .route("/parse/traffic", post(parse_traffic_endpoint))
+        .with_state(cfg);
+
+    let listener = TcpListener::bind("0.0.0.0:17490").await.expect("Failed to bind 0.0.0.0:17490");
+    axum::serve(listener, app).await.expect("aisec-runners server error");
+}

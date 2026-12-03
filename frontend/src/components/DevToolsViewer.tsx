@@ -1,0 +1,597 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import { api } from "@/lib/api";
+import type {
+  FindingItem,
+  NetworkEventItem,
+  ScanLogItem,
+  Severity,
+  UnifiedReport,
+} from "@/lib/types";
+
+type ViewerTab = "issues" | "network" | "performance" | "console";
+
+const SEVERITY_BADGE: Record<Severity, string> = {
+  CRITICAL: "bg-red-100 text-red-800 border-red-300 dark:bg-red-950/60 dark:text-red-200 dark:border-red-800",
+  HIGH: "bg-orange-100 text-orange-800 border-orange-300 dark:bg-orange-950/60 dark:text-orange-200 dark:border-orange-800",
+  MEDIUM: "bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-800",
+  LOW: "bg-blue-100 text-blue-800 border-blue-300 dark:bg-blue-950/60 dark:text-blue-200 dark:border-blue-800",
+  INFO: "bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700",
+};
+
+interface DevToolsViewerProps {
+  scanId: string;
+  report: UnifiedReport | null;
+  logs: ScanLogItem[];
+}
+
+export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
+  const [tab, setTab] = useState<ViewerTab>("issues");
+  const [sevFilter, setSevFilter] = useState<string>("ALL");
+  const [toolFilter, setToolFilter] = useState<string>("ALL");
+  const [selectedFinding, setSelectedFinding] = useState<FindingItem | null>(null);
+  const [selectedEndpoint, setSelectedEndpoint] = useState<NetworkEventItem | null>(null);
+  const [netSubTab, setNetSubTab] = useState<"inspector" | "repeater" | "decoder" | "comparer">("inspector");
+
+  // Repeater state
+  const [repMethod, setRepMethod] = useState("GET");
+  const [repUrl, setRepUrl] = useState("");
+  const [repHeaders, setRepHeaders] = useState("{}");
+  const [repBody, setRepBody] = useState("");
+  const [repResponse, setRepResponse] = useState<string>("");
+  const [repLoading, setRepLoading] = useState(false);
+
+  // Decoder state (Base64 / URL / Hex)
+  const [decInput, setDecInput] = useState("");
+  const [decOutput, setDecOutput] = useState("");
+
+  // Comparer state
+  const [cmpLeftId, setCmpLeftId] = useState("");
+  const [cmpRightId, setCmpRightId] = useState("");
+
+  const filteredFindings = useMemo(() => {
+    if (!report) return [];
+    return report.findings.filter((f) => {
+      if (sevFilter !== "ALL" && f.severity !== sevFilter) return false;
+      if (toolFilter !== "ALL" && f.source_tool !== toolFilter) return false;
+      return true;
+    });
+  }, [report, sevFilter, toolFilter]);
+
+  const loadEndpointIntoRepeater = (ep: NetworkEventItem) => {
+    setSelectedEndpoint(ep);
+    setRepMethod(ep.method);
+    setRepUrl(ep.url);
+    setRepHeaders(JSON.stringify(ep.request_headers || {}, null, 2));
+    setRepBody(ep.request_body || "");
+  };
+
+  const handleReplay = async () => {
+    setRepLoading(true);
+    setRepResponse("");
+    try {
+      const parsedHeaders = repHeaders.trim() ? JSON.parse(repHeaders) : {};
+      const res = await api.replayRequest({
+        scan_id: scanId,
+        method: repMethod,
+        url: repUrl,
+        headers: parsedHeaders,
+        body: repBody,
+      });
+      setRepResponse(
+        `HTTP ${res.status_code} (${res.latency_ms} ms)\n\nHeaders:\n${JSON.stringify(res.headers, null, 2)}\n\nBody:\n${res.body}`
+      );
+    } catch (err) {
+      setRepResponse(`Error: ${err instanceof Error ? err.message : "Replay failed"}`);
+    } finally {
+      setRepLoading(false);
+    }
+  };
+
+  const runDecoder = (action: "b64_enc" | "b64_dec" | "url_enc" | "url_dec" | "hex_enc" | "hex_dec") => {
+    try {
+      if (action === "b64_enc") setDecOutput(btoa(unescape(encodeURIComponent(decInput))));
+      else if (action === "b64_dec") setDecOutput(decodeURIComponent(escape(atob(decInput.trim()))));
+      else if (action === "url_enc") setDecOutput(encodeURIComponent(decInput));
+      else if (action === "url_dec") setDecOutput(decodeURIComponent(decInput));
+      else if (action === "hex_enc")
+        setDecOutput(
+          Array.from(new TextEncoder().encode(decInput))
+            .map((b) => b.toString(16).padStart(2, "0"))
+            .join("")
+        );
+      else if (action === "hex_dec") {
+        const clean = decInput.replace(/\s+/g, "");
+        const bytes = new Uint8Array((clean.match(/.{1,2}/g) || []).map((h) => parseInt(h, 16)));
+        setDecOutput(new TextDecoder().decode(bytes));
+      }
+    } catch {
+      setDecOutput("Decode error: input format does not match selected encoding.");
+    }
+  };
+
+  const cmpLeft = report?.endpoints.find((e) => e.id === cmpLeftId);
+  const cmpRight = report?.endpoints.find((e) => e.id === cmpRightId);
+
+  return (
+    <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+      {/* DevTools-style Top Tab Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 px-4 py-2">
+        <div role="tablist" aria-label="Show Reporting Views" className="flex flex-wrap gap-1">
+          {[
+            { id: "issues", label: `Issues (${report?.findings.length ?? 0})` },
+            { id: "network", label: `Site Map & Network (${report?.endpoints.length ?? 0})` },
+            { id: "performance", label: `Performance k6 (${report?.performance_metrics.length ?? 0})` },
+            { id: "console", label: `Console & Errors (${logs.length})` },
+          ].map((item) => (
+            <button
+              key={item.id}
+              role="tab"
+              aria-selected={tab === item.id}
+              type="button"
+              onClick={() => setTab(item.id as ViewerTab)}
+              className={`min-h-[38px] rounded px-3 py-1.5 text-xs font-semibold transition-colors ${
+                tab === item.id
+                  ? "bg-accent text-white"
+                  : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {report && (
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+            <span className="rounded bg-red-100 px-2 py-0.5 text-red-800 dark:bg-red-950/60 dark:text-red-200">
+              CRIT {report.summary.critical}
+            </span>
+            <span className="rounded bg-orange-100 px-2 py-0.5 text-orange-800 dark:bg-orange-950/60 dark:text-orange-200">
+              HIGH {report.summary.high}
+            </span>
+            <span className="rounded bg-amber-100 px-2 py-0.5 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+              MED {report.summary.medium}
+            </span>
+            <span className="rounded bg-blue-100 px-2 py-0.5 text-blue-800 dark:bg-blue-950/60 dark:text-blue-200">
+              LOW {report.summary.low}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Tab 1: Issues / Vulnerabilities */}
+      {tab === "issues" && (
+        <div className="p-4">
+          {!report ? (
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              Report findings will appear here once Phase 2 finishes normalization.
+            </p>
+          ) : (
+            <>
+              <div className="mb-3 flex flex-wrap gap-3">
+                <select
+                  aria-label="Filter by severity"
+                  value={sevFilter}
+                  onChange={(e) => setSevFilter(e.target.value)}
+                  className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs"
+                >
+                  <option value="ALL">All Severities</option>
+                  <option value="CRITICAL">CRITICAL</option>
+                  <option value="HIGH">HIGH</option>
+                  <option value="MEDIUM">MEDIUM</option>
+                  <option value="LOW">LOW</option>
+                  <option value="INFO">INFO</option>
+                </select>
+                <select
+                  aria-label="Filter by tool"
+                  value={toolFilter}
+                  onChange={(e) => setToolFilter(e.target.value)}
+                  className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs"
+                >
+                  <option value="ALL">All Tools</option>
+                  <option value="zap">OWASP ZAP</option>
+                  <option value="sqlmap">sqlmap</option>
+                  <option value="burp">Burp Adapter</option>
+                  <option value="k6">k6</option>
+                </select>
+              </div>
+
+              {filteredFindings.length === 0 ? (
+                <div className="rounded border border-slate-200 dark:border-slate-800 p-6 text-center text-sm text-slate-600 dark:text-slate-400">
+                  No findings match the current filter.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                  <div className="max-h-[460px] space-y-2 overflow-y-auto lg:col-span-5">
+                    {filteredFindings.map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setSelectedFinding(f)}
+                        className={`w-full rounded border p-3 text-left transition-colors ${
+                          selectedFinding?.id === f.id
+                            ? "border-accent bg-teal-50/60 dark:bg-teal-950/30"
+                            : "border-slate-200 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/50"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-xs font-bold text-slate-500 dark:text-slate-400">
+                            {f.id} · {f.source_tool}
+                          </span>
+                          <span className={`rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${SEVERITY_BADGE[f.severity]}`}>
+                            {f.severity}
+                          </span>
+                        </div>
+                        <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">{f.title}</div>
+                        <div className="mt-0.5 truncate font-mono text-xs text-slate-600 dark:text-slate-400">
+                          {f.endpoint}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 lg:col-span-7">
+                    {selectedFinding ? (
+                      <div className="space-y-3 text-sm">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="font-bold text-slate-900 dark:text-slate-100">{selectedFinding.title}</h3>
+                          <span className={`rounded border px-2 py-0.5 font-mono text-xs font-semibold ${SEVERITY_BADGE[selectedFinding.severity]}`}>
+                            {selectedFinding.severity}
+                          </span>
+                        </div>
+                        <div className="font-mono text-xs text-slate-600 dark:text-slate-400">
+                          Endpoint: {selectedFinding.endpoint}
+                          {selectedFinding.parameter ? ` | Param: ${selectedFinding.parameter}` : ""}
+                        </div>
+                        <div>
+                          <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Description</div>
+                          <p className="mt-1 text-slate-700 dark:text-slate-300">{selectedFinding.description}</p>
+                        </div>
+                        <div>
+                          <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Remediation</div>
+                          <p className="mt-1 text-slate-700 dark:text-slate-300">{selectedFinding.remediation}</p>
+                        </div>
+                        <div>
+                          <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Evidence & Raw Output</div>
+                          <pre className="mt-1 max-h-48 overflow-auto rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 font-mono text-xs">
+                            {JSON.stringify(selectedFinding.evidence, null, 2)}
+                            {selectedFinding.raw_tool_output ? `\n\n${selectedFinding.raw_tool_output}` : ""}
+                          </pre>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-sm text-slate-500 dark:text-slate-400">
+                        Select a finding on the left to inspect evidence and remediation details.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Tab 2: Site Map, Network Inspector, Repeater, Decoder, Comparer */}
+      {tab === "network" && (
+        <div className="p-4">
+          <div className="mb-3 flex flex-wrap gap-1 border-b border-slate-200 dark:border-slate-800 pb-2">
+            {[
+              { id: "inspector", label: "Site Map & Inspector" },
+              { id: "repeater", label: "Repeater" },
+              { id: "decoder", label: "Decoder" },
+              { id: "comparer", label: "Comparer" },
+            ].map((sub) => (
+              <button
+                key={sub.id}
+                type="button"
+                onClick={() => setNetSubTab(sub.id as typeof netSubTab)}
+                className={`min-h-[34px] rounded px-3 py-1 text-xs font-semibold ${
+                  netSubTab === sub.id
+                    ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                    : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                }`}
+              >
+                {sub.label}
+              </button>
+            ))}
+          </div>
+
+          {netSubTab === "inspector" && (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div className="max-h-[440px] overflow-auto rounded border border-slate-200 dark:border-slate-800 lg:col-span-6">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                    <tr>
+                      <th className="px-2.5 py-2">Method</th>
+                      <th className="px-2.5 py-2">URL</th>
+                      <th className="px-2.5 py-2">Status</th>
+                      <th className="px-2.5 py-2">Tags</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {(report?.endpoints || []).map((ep) => (
+                      <tr
+                        key={ep.id}
+                        onClick={() => loadEndpointIntoRepeater(ep)}
+                        className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 ${
+                          selectedEndpoint?.id === ep.id ? "bg-teal-50/70 dark:bg-teal-950/30" : ""
+                        }`}
+                      >
+                        <td className="px-2.5 py-2 font-mono font-bold">{ep.method}</td>
+                        <td className="max-w-[240px] truncate px-2.5 py-2 font-mono">{ep.url}</td>
+                        <td className="px-2.5 py-2 font-mono">{ep.status_code}</td>
+                        <td className="px-2.5 py-2 font-mono text-[10px]">{ep.tags.join(", ")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {(!report || report.endpoints.length === 0) && (
+                  <p className="p-4 text-xs text-slate-500">No network endpoints recorded yet.</p>
+                )}
+              </div>
+
+              <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 lg:col-span-6">
+                {selectedEndpoint ? (
+                  <div className="space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono font-bold">
+                        {selectedEndpoint.method} {selectedEndpoint.url}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setNetSubTab("repeater")}
+                        className="rounded bg-accent px-2.5 py-1 font-semibold text-white hover:bg-accent-hover"
+                      >
+                        Send to Repeater
+                      </button>
+                    </div>
+                    <div className="font-semibold text-slate-500">Request Headers</div>
+                    <pre className="max-h-28 overflow-auto rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2 font-mono">
+                      {JSON.stringify(selectedEndpoint.request_headers, null, 2)}
+                    </pre>
+                    <div className="font-semibold text-slate-500">Response Snippet</div>
+                    <pre className="max-h-48 overflow-auto rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2 font-mono">
+                      {selectedEndpoint.response_snippet || "(empty response body)"}
+                    </pre>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">Click an endpoint row to inspect headers and response snippet.</p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {netSubTab === "repeater" && (
+            <div className="space-y-3">
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <select
+                  value={repMethod}
+                  onChange={(e) => setRepMethod(e.target.value)}
+                  className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
+                >
+                  <option>GET</option>
+                  <option>POST</option>
+                  <option>PUT</option>
+                  <option>DELETE</option>
+                </select>
+                <input
+                  type="text"
+                  value={repUrl}
+                  onChange={(e) => setRepUrl(e.target.value)}
+                  placeholder="http://localhost:17430/rest/products/search?q=apple"
+                  className="flex-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={repLoading || !repUrl.trim()}
+                  onClick={handleReplay}
+                  className="min-h-[38px] rounded bg-accent px-4 py-2 text-xs font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
+                >
+                  {repLoading ? "Sending..." : "Send Request"}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <label className="block text-xs font-medium">
+                  Headers (JSON)
+                  <textarea
+                    rows={5}
+                    value={repHeaders}
+                    onChange={(e) => setRepHeaders(e.target.value)}
+                    className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 p-2 font-mono text-xs"
+                  />
+                </label>
+                <label className="block text-xs font-medium">
+                  Body
+                  <textarea
+                    rows={5}
+                    value={repBody}
+                    onChange={(e) => setRepBody(e.target.value)}
+                    className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 p-2 font-mono text-xs"
+                  />
+                </label>
+              </div>
+              <pre className="max-h-64 overflow-auto rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 font-mono text-xs">
+                {repResponse || "Response output will appear here."}
+              </pre>
+            </div>
+          )}
+
+          {netSubTab === "decoder" && (
+            <div className="space-y-3">
+              <textarea
+                rows={4}
+                value={decInput}
+                onChange={(e) => setDecInput(e.target.value)}
+                placeholder="Paste Base64, URL-encoded, or Hex payload..."
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 p-2.5 font-mono text-xs"
+              />
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { id: "b64_enc", label: "Base64 Encode" },
+                  { id: "b64_dec", label: "Base64 Decode" },
+                  { id: "url_enc", label: "URL Encode" },
+                  { id: "url_dec", label: "URL Decode" },
+                  { id: "hex_enc", label: "Hex Encode" },
+                  { id: "hex_dec", label: "Hex Decode" },
+                ].map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => runDecoder(b.id as Parameters<typeof runDecoder>[0])}
+                    className="min-h-[34px] rounded border border-slate-300 dark:border-slate-700 px-3 py-1 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    {b.label}
+                  </button>
+                ))}
+              </div>
+              <pre className="min-h-[96px] overflow-auto rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 font-mono text-xs">
+                {decOutput || "Decoded output appears here."}
+              </pre>
+            </div>
+          )}
+
+          {netSubTab === "comparer" && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <select
+                  value={cmpLeftId}
+                  onChange={(e) => setCmpLeftId(e.target.value)}
+                  className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
+                >
+                  <option value="">Select Left Response</option>
+                  {(report?.endpoints || []).map((ep) => (
+                    <option key={ep.id} value={ep.id}>
+                      {ep.id}: {ep.method} {ep.url} [{ep.status_code}]
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={cmpRightId}
+                  onChange={(e) => setCmpRightId(e.target.value)}
+                  className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
+                >
+                  <option value="">Select Right Response</option>
+                  {(report?.endpoints || []).map((ep) => (
+                    <option key={ep.id} value={ep.id}>
+                      {ep.id}: {ep.method} {ep.url} [{ep.status_code}]
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <pre className="max-h-64 overflow-auto rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 font-mono text-xs">
+                  {cmpLeft ? `Status: ${cmpLeft.status_code} | ${cmpLeft.latency_ms}ms\n\n${cmpLeft.response_snippet}` : "Left response"}
+                </pre>
+                <pre className="max-h-64 overflow-auto rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 font-mono text-xs">
+                  {cmpRight ? `Status: ${cmpRight.status_code} | ${cmpRight.latency_ms}ms\n\n${cmpRight.response_snippet}` : "Right response"}
+                </pre>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 3: Performance (k6) */}
+      {tab === "performance" && (
+        <div className="p-4">
+          {!report || report.performance_metrics.length === 0 ? (
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              No Grafana k6 metrics recorded for this scan yet.
+            </p>
+          ) : (
+            <div className="space-y-4">
+              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Overall Performance Score: <span className="font-mono text-slate-900 dark:text-slate-100">{report.summary.performance_score}</span>
+              </div>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {report.performance_metrics.map((m, idx) => (
+                  <div key={idx} className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-mono text-xs font-bold">{m.endpoint}</span>
+                      <span
+                        className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                          m.thresholds_passed
+                            ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
+                            : "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200"
+                        }`}
+                      >
+                        {m.thresholds_passed ? "THRESHOLDS PASS" : "THRESHOLDS FAIL"}
+                      </span>
+                    </div>
+                    <div className="mt-3 grid grid-cols-3 gap-2 font-mono text-xs">
+                      <div>
+                        <div className="text-[11px] text-slate-500">RPS</div>
+                        <div className="font-bold">{m.rps}</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">p95 Latency</div>
+                        <div className="font-bold">{m.p95_latency_ms} ms</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Error Rate</div>
+                        <div className="font-bold">{m.error_rate_percent}%</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Avg Latency</div>
+                        <div>{m.avg_latency_ms} ms</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Total Reqs</div>
+                        <div>{m.total_requests}</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">HTTP 429</div>
+                        <div>{m.rate_limited_429_count}</div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 4: Console & Errors */}
+      {tab === "console" && (
+        <div className="p-4 space-y-3">
+          {report?.errors && report.errors.length > 0 && (
+            <div className="rounded border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-3">
+              <div className="text-xs font-bold text-red-800 dark:text-red-200">Tool Errors</div>
+              <ul className="mt-1 space-y-1 font-mono text-xs text-red-700 dark:text-red-300">
+                {report.errors.map((e, i) => (
+                  <li key={i}>{e}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="max-h-96 overflow-auto rounded border border-slate-200 dark:border-slate-800 bg-slate-950 p-3 font-mono text-xs text-slate-200">
+            {logs.length === 0 ? (
+              <div className="text-slate-400">No console events logged yet.</div>
+            ) : (
+              logs.map((l, idx) => (
+                <div key={idx} className="py-0.5">
+                  <span className="text-slate-500">[{l.phase}]</span>{" "}
+                  <span
+                    className={
+                      l.level === "ERROR"
+                        ? "text-red-400"
+                        : l.level === "WARN"
+                        ? "text-amber-300"
+                        : "text-teal-300"
+                    }
+                  >
+                    {l.level}
+                  </span>{" "}
+                  <span className="text-slate-400">({l.source}):</span> {l.message}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
