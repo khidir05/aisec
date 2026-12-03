@@ -52,6 +52,7 @@ app = FastAPI(title="aisec API", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
+    allow_origin_regex=r"^https?://[^/]+(:17400|:3000)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

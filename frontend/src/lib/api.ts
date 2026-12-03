@@ -15,6 +15,41 @@ import type {
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:17410";
 export const WS_BASE = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:17410";
 
+function isLocalhostUrl(url: string): boolean {
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(url.trim()) || /^wss?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(url.trim());
+}
+
+export function getApiBase(): string {
+  const configured = process.env.NEXT_PUBLIC_API_URL || "http://localhost:17410";
+  if (typeof window !== "undefined" && isLocalhostUrl(configured)) {
+    const port = (() => {
+      try {
+        return new URL(configured).port || "17410";
+      } catch {
+        return "17410";
+      }
+    })();
+    return `${window.location.protocol}//${window.location.hostname}:${port}`;
+  }
+  return configured;
+}
+
+export function getWsBase(): string {
+  const configured = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:17410";
+  if (typeof window !== "undefined" && isLocalhostUrl(configured)) {
+    const port = (() => {
+      try {
+        return new URL(configured.replace(/^ws/i, "http")).port || "17410";
+      } catch {
+        return "17410";
+      }
+    })();
+    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${wsProto}//${window.location.hostname}:${port}`;
+  }
+  return configured;
+}
+
 export function getAdminToken(): string {
   if (typeof window === "undefined") return "";
   return localStorage.getItem("aisec_admin_token") || "";
@@ -31,7 +66,7 @@ export function setAdminToken(token: string): void {
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const adminToken = getAdminToken();
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${getApiBase()}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -104,10 +139,11 @@ export const api = {
       ai?: AIConfig;
     }
   ) => apiFetch<ReportDocumentItem>(`/api/scans/${scanId}/export`, { method: "POST", body: JSON.stringify(payload) }),
-  downloadUrl: (scanId: string, docId: string) => `${API_BASE}/api/scans/${scanId}/documents/${docId}/download`,
+  downloadUrl: (scanId: string, docId: string) => `${getApiBase()}/api/scans/${scanId}/documents/${docId}/download`,
   wsUrl: (scanId: string) => {
     const tok = getAdminToken();
-    return tok ? `${WS_BASE}/ws/scans/${scanId}?token=${encodeURIComponent(tok)}` : `${WS_BASE}/ws/scans/${scanId}`;
+    const base = getWsBase();
+    return tok ? `${base}/ws/scans/${scanId}?token=${encodeURIComponent(tok)}` : `${base}/ws/scans/${scanId}`;
   },
   replayRequest: (payload: { scan_id?: string; method: string; url: string; headers: Record<string, string>; body: string }) =>
     apiFetch<{ status_code: number; latency_ms: number; headers: Record<string, string>; body: string }>(
