@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# aisec Self-Hosted Installer (Linux / macOS)
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/<OWNER>/aisec/main/install.sh | bash
+# Options:
+#   AISEC_INSTALL_MODE=image|dockerfile   (default: image)
+#   AISEC_DIR=/opt/aisec                  (default: $HOME/aisec)
+#   AISEC_REPO_URL=https://github.com/<OWNER>/aisec.git
+#   AISEC_RAW_BASE=https://raw.githubusercontent.com/<OWNER>/aisec/main
+
+AISEC_DIR="${AISEC_DIR:-$HOME/aisec}"
+AISEC_INSTALL_MODE="${AISEC_INSTALL_MODE:-}"
+AISEC_REPO_URL="${AISEC_REPO_URL:-https://github.com/amlabar/aisec.git}"
+AISEC_RAW_BASE="${AISEC_RAW_BASE:-https://raw.githubusercontent.com/amlabar/aisec/main}"
+
+echo "========================================"
+echo "  aisec Self-Hosted Installer"
+echo "========================================"
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "[ERROR] Docker is required. Install Docker first: https://docs.docker.com/get-docker/"
+  exit 1
+fi
+
+if ! docker compose version >/dev/null 2>&1; then
+  echo "[ERROR] Docker Compose v2 ('docker compose') is required."
+  exit 1
+fi
+
+if [ -z "$AISEC_INSTALL_MODE" ]; then
+  if [ -t 0 ]; then
+    echo "Select installation mode:"
+    echo "  1) Pre-built Docker Images (Recommended - zero source code on server)"
+    echo "  2) Build from Dockerfile (Clones repository and builds locally)"
+    read -r -p "Choose [1/2] (default 1): " choice
+    case "${choice:-1}" in
+      2) AISEC_INSTALL_MODE="dockerfile" ;;
+      *) AISEC_INSTALL_MODE="image" ;;
+    esac
+  else
+    AISEC_INSTALL_MODE="image"
+  fi
+fi
+
+generate_b64() {
+  local bytes="$1"
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 "$bytes" | tr '+/' '-_' | tr -d '\n'
+  else
+    head -c "$bytes" /dev/urandom | base64 | tr '+/' '-_' | tr -d '\n'
+  fi
+}
+
+write_env_if_missing() {
+  local env_file="$1/.env"
+  if [ -f "$env_file" ]; then
+    echo "[INFO] Keeping existing $env_file"
+    return
+  fi
+  local enc_key runner_tok pg_pass zap_key
+  enc_key="$(generate_b64 32)"
+  runner_tok="$(generate_b64 24)"
+  pg_pass="$(generate_b64 18)"
+  zap_key="$(generate_b64 16)"
+
+  cat > "$env_file" <<EOF
+POSTGRES_USER=aisec
+POSTGRES_PASSWORD=${pg_pass}
+POSTGRES_DB=aisec
+DATABASE_URL=postgresql+asyncpg://aisec:${pg_pass}@postgres:5432/aisec
+REDIS_URL=redis://redis:6379/0
+
+AISEC_ENCRYPTION_KEY=${enc_key}
+AISEC_ADMIN_TOKEN=
+AISEC_RUNNER_TOKEN=${runner_tok}
+AISEC_EPHEMERAL_TTL_SECONDS=1800
+
+AISEC_ALLOW_PRIVATE_TARGETS=true
+AISEC_MAX_K6_VUS=50
+AISEC_MAX_K6_DURATION_SECONDS=60
+AISEC_MAX_SQLMAP_RISK=1
+AISEC_MAX_SQLMAP_LEVEL=1
+
+ZAP_API_URL=http://zap:17480
+ZAP_API_KEY=${zap_key}
+RUNNER_MODE=remote
+RUNNER_SERVICE_URL=http://runners:17490
+PROXY_CONTROL_URL=http://proxy:17489
+
+AI_DEFAULT_BASE_URL=http://host.docker.internal:11434/v1
+AI_DEFAULT_API_KEY=
+AI_DEFAULT_MODEL=llama3.1
+
+AISEC_WEB_PORT=17400
+AISEC_API_PORT=17410
+AISEC_PROXY_PORT=17488
+NEXT_PUBLIC_API_URL=http://localhost:17410
+NEXT_PUBLIC_WS_URL=ws://localhost:17410
+CORS_ORIGINS=http://localhost:17400,http://127.0.0.1:17400
+EOF
+  echo "[INFO] Generated $env_file with fresh secrets."
+}
+
+mkdir -p "$AISEC_DIR"
+cd "$AISEC_DIR"
+
+if [ "$AISEC_INSTALL_MODE" = "dockerfile" ]; then
+  echo "[INFO] Installing via Dockerfile build in $AISEC_DIR..."
+  if ! command -v git >/dev/null 2>&1; then
+    echo "[ERROR] git is required for dockerfile mode."
+    exit 1
+  fi
+  if [ ! -d "$AISEC_DIR/.git" ]; then
+    git clone --depth 1 "$AISEC_REPO_URL" "$AISEC_DIR"
+  else
+    git -C "$AISEC_DIR" pull --ff-only
+  fi
+  write_env_if_missing "$AISEC_DIR"
+  docker compose up --build -d
+else
+  echo "[INFO] Installing via Pre-built Docker Images (no source code) in $AISEC_DIR..."
+  curl -fsSL "$AISEC_RAW_BASE/docker-compose.dist.yml" -o "$AISEC_DIR/docker-compose.yml"
+  write_env_if_missing "$AISEC_DIR"
+  docker compose pull
+  docker compose up -d
+fi
+
+echo ""
+echo "aisec is running!"
+echo "  Web UI:     http://localhost:17400"
+echo "  API:        http://localhost:17410"
+echo "  Live Proxy: 127.0.0.1:17488"
+echo "  Install dir: $AISEC_DIR"

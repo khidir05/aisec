@@ -130,6 +130,12 @@ export const api = {
     }
   ) => apiFetch<ScanJobItem>(`/api/scans/${scanId}/crucial-key`, { method: "POST", body: JSON.stringify(payload) }),
   cancelScan: (scanId: string) => apiFetch<ScanJobItem>(`/api/scans/${scanId}/cancel`, { method: "POST" }),
+  deleteScan: (scanId: string) =>
+    apiFetch<{ status: string; id: string }>(`/api/scans/${scanId}`, { method: "DELETE" }),
+  clearScanHistory: (includeActive = false) =>
+    apiFetch<{ status: string; deleted_count: number }>(`/api/scans?include_active=${includeActive}`, {
+      method: "DELETE",
+    }),
   exportDocument: (
     scanId: string,
     payload: {

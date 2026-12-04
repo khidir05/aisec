@@ -21,6 +21,7 @@ export default function DashboardPage() {
   const [scans, setScans] = useState<ScanJobItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
 
   const loadScans = async () => {
     setLoading(true);
@@ -32,6 +33,30 @@ export default function DashboardPage() {
       setError(err instanceof Error ? err.message : "Failed to load scans from backend API.");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleDeleteScan = async (scanId: string) => {
+    setBusyId(scanId);
+    try {
+      await api.deleteScan(scanId);
+      setScans((prev) => prev.filter((s) => s.id !== scanId));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete scan.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleClearHistory = async () => {
+    setBusyId("ALL");
+    try {
+      await api.clearScanHistory(false);
+      await loadScans();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to clear scan history.");
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -47,11 +72,11 @@ export default function DashboardPage() {
             Security & Performance Scans
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Self-hosted orchestration for OWASP ZAP, Burp traffic, sqlmap, Grafana k6, and AI document export.
+            Self-hosted automated security discovery, injection probing, load testing, and AI document export.
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={loadScans}
@@ -59,6 +84,16 @@ export default function DashboardPage() {
           >
             Refresh
           </button>
+          {scans.length > 0 && (
+            <button
+              type="button"
+              disabled={busyId === "ALL"}
+              onClick={handleClearHistory}
+              className="min-h-[42px] rounded border border-red-300 dark:border-red-800 px-3.5 py-2 text-sm font-medium text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
+            >
+              {busyId === "ALL" ? "Clearing..." : "Clear History"}
+            </button>
+          )}
           <Link
             href="/scans/new"
             className="min-h-[42px] inline-flex items-center rounded bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover"
@@ -128,12 +163,22 @@ export default function DashboardPage() {
                     {scan.created_at ? new Date(scan.created_at).toLocaleString() : "-"}
                   </td>
                   <td className="px-4 py-3 text-right">
-                    <Link
-                      href={`/scans/${scan.id}`}
-                      className="inline-flex min-h-[34px] items-center rounded border border-slate-300 dark:border-slate-700 px-3 py-1 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      {scan.state === "WAITING_CRUCIAL_KEY" ? "Input Key & Resume" : "Open Console"}
-                    </Link>
+                    <div className="inline-flex items-center gap-2">
+                      <Link
+                        href={`/scans/${scan.id}`}
+                        className="inline-flex min-h-[34px] items-center rounded border border-slate-300 dark:border-slate-700 px-3 py-1 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        {scan.state === "WAITING_CRUCIAL_KEY" ? "Input Key & Resume" : "Open Console"}
+                      </Link>
+                      <button
+                        type="button"
+                        disabled={busyId === scan.id}
+                        onClick={() => handleDeleteScan(scan.id)}
+                        className="inline-flex min-h-[34px] items-center rounded border border-red-300 dark:border-red-900 px-2.5 py-1 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
+                      >
+                        {busyId === scan.id ? "..." : "Delete"}
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}

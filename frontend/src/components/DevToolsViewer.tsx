@@ -20,6 +20,33 @@ const SEVERITY_BADGE: Record<Severity, string> = {
   INFO: "bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700",
 };
 
+const TOOL_LABEL: Record<string, string> = {
+  zap: "Web Scanner",
+  sqlmap: "SQL Probe",
+  burp: "Traffic Import",
+  k6: "Load Engine",
+  "rust-discover": "Fast Crawler",
+  "rust-proxy": "Live Proxy",
+};
+
+function formatTool(tool: string): string {
+  return TOOL_LABEL[tool] || tool;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes) return "0 B";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function formatMs(ms: number): string {
+  if (ms === 0) return "0s";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+  if (ms < 1) return `${(ms * 1000).toFixed(0)}µs`;
+  return `${ms.toFixed(2)}ms`;
+}
+
 interface DevToolsViewerProps {
   scanId: string;
   report: UnifiedReport | null;
@@ -122,7 +149,7 @@ export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
           {[
             { id: "issues", label: `Issues (${report?.findings.length ?? 0})` },
             { id: "network", label: `Site Map & Network (${report?.endpoints.length ?? 0})` },
-            { id: "performance", label: `Performance k6 (${report?.performance_metrics.length ?? 0})` },
+            { id: "performance", label: `Load & Performance (${report?.performance_metrics.length ?? 0})` },
             { id: "console", label: `Console & Errors (${logs.length})` },
           ].map((item) => (
             <button
@@ -189,11 +216,12 @@ export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
                   onChange={(e) => setToolFilter(e.target.value)}
                   className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs"
                 >
-                  <option value="ALL">All Tools</option>
-                  <option value="zap">OWASP ZAP</option>
-                  <option value="sqlmap">sqlmap</option>
-                  <option value="burp">Burp Adapter</option>
-                  <option value="k6">k6</option>
+                  <option value="ALL">All Modules</option>
+                  <option value="zap">Web Scanner</option>
+                  <option value="sqlmap">SQL Probe</option>
+                  <option value="burp">Traffic Import</option>
+                  <option value="k6">Load Engine</option>
+                  <option value="rust-discover">Fast Crawler</option>
                 </select>
               </div>
 
@@ -217,7 +245,7 @@ export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-mono text-xs font-bold text-slate-500 dark:text-slate-400">
-                            {f.id} · {f.source_tool}
+                            {f.id} · {formatTool(f.source_tool)}
                           </span>
                           <span className={`rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${SEVERITY_BADGE[f.severity]}`}>
                             {f.severity}
@@ -493,22 +521,26 @@ export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
         </div>
       )}
 
-      {/* Tab 3: Performance (k6) */}
+      {/* Tab 3: Load & Performance */}
       {tab === "performance" && (
         <div className="p-4">
           {!report || report.performance_metrics.length === 0 ? (
             <p className="text-sm text-slate-600 dark:text-slate-400">
-              No Grafana k6 metrics recorded for this scan yet.
+              No load & performance metrics recorded for this scan yet.
             </p>
           ) : (
-            <div className="space-y-4">
+            <div className="space-y-5">
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                Overall Performance Score: <span className="font-mono text-slate-900 dark:text-slate-100">{report.summary.performance_score}</span>
+                Overall Performance Score:{" "}
+                <span className="font-mono text-slate-900 dark:text-slate-100">{report.summary.performance_score}</span>
               </div>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="space-y-4">
                 {report.performance_metrics.map((m, idx) => (
-                  <div key={idx} className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4">
-                    <div className="flex items-center justify-between gap-2">
+                  <div
+                    key={idx}
+                    className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="truncate font-mono text-xs font-bold">{m.endpoint}</span>
                       <span
                         className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold ${
@@ -520,32 +552,84 @@ export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
                         {m.thresholds_passed ? "THRESHOLDS PASS" : "THRESHOLDS FAIL"}
                       </span>
                     </div>
-                    <div className="mt-3 grid grid-cols-3 gap-2 font-mono text-xs">
+
+                    {/* Top Execution Summary Grid */}
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6 font-mono text-xs">
                       <div>
-                        <div className="text-[11px] text-slate-500">RPS</div>
-                        <div className="font-bold">{m.rps}</div>
+                        <div className="text-[11px] text-slate-500">vus / vus_max</div>
+                        <div className="font-bold">
+                          {m.vus} / {m.vus_max || m.vus}
+                        </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-slate-500">p95 Latency</div>
-                        <div className="font-bold">{m.p95_latency_ms} ms</div>
+                        <div className="text-[11px] text-slate-500">duration</div>
+                        <div className="font-bold">{m.duration_seconds}s</div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-slate-500">Error Rate</div>
+                        <div className="text-[11px] text-slate-500">http_reqs</div>
+                        <div className="font-bold">
+                          {m.total_requests} ({m.rps}/s)
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">iterations</div>
+                        <div className="font-bold">
+                          {m.iterations ?? m.total_requests} ({m.iterations_per_sec ?? m.rps}/s)
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">data_received</div>
+                        <div className="font-bold">
+                          {formatBytes(m.data_received_bytes || 0)} ({formatBytes(Math.round(m.data_received_rate_bps || 0))}/s)
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">data_sent</div>
+                        <div className="font-bold">
+                          {formatBytes(m.data_sent_bytes || 0)} ({formatBytes(Math.round(m.data_sent_rate_bps || 0))}/s)
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">error_rate</div>
                         <div className="font-bold">{m.error_rate_percent}%</div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-slate-500">Avg Latency</div>
-                        <div>{m.avg_latency_ms} ms</div>
-                      </div>
-                      <div>
-                        <div className="text-[11px] text-slate-500">Total Reqs</div>
-                        <div>{m.total_requests}</div>
-                      </div>
-                      <div>
                         <div className="text-[11px] text-slate-500">HTTP 429</div>
-                        <div>{m.rate_limited_429_count}</div>
+                        <div className="font-bold">{m.rate_limited_429_count}</div>
                       </div>
                     </div>
+
+                    {/* Detailed Timing Breakdown Table */}
+                    {m.timings && Object.keys(m.timings).length > 0 && (
+                      <div className="overflow-x-auto rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                        <table className="w-full text-left font-mono text-xs">
+                          <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800/70 text-[11px] text-slate-600 dark:text-slate-300">
+                            <tr>
+                              <th className="px-3 py-2">metric</th>
+                              <th className="px-3 py-2">avg</th>
+                              <th className="px-3 py-2">min</th>
+                              <th className="px-3 py-2">med</th>
+                              <th className="px-3 py-2">max</th>
+                              <th className="px-3 py-2">p(90)</th>
+                              <th className="px-3 py-2">p(95)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                            {Object.entries(m.timings).map(([metricName, t]) => (
+                              <tr key={metricName}>
+                                <td className="px-3 py-1.5 font-semibold text-teal-700 dark:text-teal-300">{metricName}</td>
+                                <td className="px-3 py-1.5">{formatMs(t.avg)}</td>
+                                <td className="px-3 py-1.5">{formatMs(t.min)}</td>
+                                <td className="px-3 py-1.5">{formatMs(t.med)}</td>
+                                <td className="px-3 py-1.5">{formatMs(t.max)}</td>
+                                <td className="px-3 py-1.5">{formatMs(t.p90)}</td>
+                                <td className="px-3 py-1.5 font-semibold">{formatMs(t.p95)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

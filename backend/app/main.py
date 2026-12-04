@@ -313,6 +313,45 @@ async def cancel_scan(scan_id: str, db: AsyncSession = Depends(get_db)) -> dict[
     return _serialize_scan(job)
 
 
+async def _cleanup_scan_files(scan_id: str, db: AsyncSession) -> None:
+    docs = (await db.execute(select(ReportDocument).where(ReportDocument.scan_id == scan_id))).scalars().all()
+    for d in docs:
+        if d.file_path:
+            try:
+                Path(d.file_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+@app.delete("/api/scans/{scan_id}")
+async def delete_scan(scan_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    job = await db.get(ScanJob, scan_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan not found")
+
+    await _cleanup_scan_files(scan_id, db)
+    await ephemeral_store.wipe(scan_id)
+    await db.delete(job)
+    await db.commit()
+    return {"status": "deleted", "id": scan_id}
+
+
+@app.delete("/api/scans")
+async def clear_scan_history(include_active: bool = False, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    rows = (await db.execute(select(ScanJob))).scalars().all()
+    active_states = {ScanState.START_TESTING.value, ScanState.PROCESS_TESTING_PHASE_1.value, ScanState.PROCESS_TESTING_CONTINUE.value}
+    deleted_count = 0
+    for job in rows:
+        if not include_active and job.state in active_states:
+            continue
+        await _cleanup_scan_files(job.id, db)
+        await ephemeral_store.wipe(job.id)
+        await db.delete(job)
+        deleted_count += 1
+    await db.commit()
+    return {"status": "cleared", "deleted_count": deleted_count}
+
+
 @app.get("/api/scans/{scan_id}/report")
 async def get_scan_report(scan_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     job = await db.get(ScanJob, scan_id)

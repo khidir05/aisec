@@ -9,7 +9,7 @@ const ALL_SECTIONS = [
   { id: "executive_summary", label: "Executive Summary" },
   { id: "scope_and_methodology", label: "Scope & Methodology" },
   { id: "vulnerability_findings", label: "Vulnerability Findings" },
-  { id: "performance_metrics", label: "Performance Metrics (k6)" },
+  { id: "performance_metrics", label: "Performance & Load Metrics" },
   { id: "remediation_plan", label: "Remediation Plan" },
 ];
 
@@ -197,29 +197,29 @@ export default function NewScanPage() {
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-5 text-sm">
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={enableZap} onChange={(e) => setEnableZap(e.target.checked)} />
-            OWASP ZAP
+            Web Discovery & Scanner
           </label>
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={enableAjaxSpider} onChange={(e) => setEnableAjaxSpider(e.target.checked)} />
-            ZAP AJAX Spider
+            SPA / JS Crawler
           </label>
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={enableProxyCapture} onChange={(e) => setEnableProxyCapture(e.target.checked)} />
-            Rust Proxy (:17488)
+            Live Traffic Proxy (:17488)
           </label>
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={enableSqlmap} onChange={(e) => setEnableSqlmap(e.target.checked)} />
-            sqlmap (GET data)
+            SQL Probe (GET data)
           </label>
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={enableK6} onChange={(e) => setEnableK6(e.target.checked)} />
-            Grafana k6 Load
+            Load & Stress Test
           </label>
         </div>
 
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
           <label className="block text-xs font-medium">
-            k6 Virtual Users (VUs)
+            Virtual Users (VUs)
             <input
               type="number"
               min={1}
@@ -230,7 +230,7 @@ export default function NewScanPage() {
             />
           </label>
           <label className="block text-xs font-medium">
-            k6 Duration (sec)
+            Load Duration (sec)
             <input
               type="number"
               min={5}
@@ -241,7 +241,7 @@ export default function NewScanPage() {
             />
           </label>
           <label className="block text-xs font-medium">
-            sqlmap Risk (1-3)
+            Probe Risk (1-3)
             <input
               type="number"
               min={1}
@@ -252,7 +252,7 @@ export default function NewScanPage() {
             />
           </label>
           <label className="block text-xs font-medium">
-            sqlmap Level (1-5)
+            Probe Depth Level (1-5)
             <input
               type="number"
               min={1}
@@ -296,7 +296,7 @@ export default function NewScanPage() {
 
         <details className="rounded border border-slate-200 dark:border-slate-800 p-3 text-xs">
           <summary className="cursor-pointer font-semibold text-slate-700 dark:text-slate-300">
-            Optional: Import Burp Suite XML or HAR Traffic (Upload File or Paste)
+            Optional: Import Proxy XML or HAR Traffic (Upload File or Paste)
           </summary>
           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
@@ -326,7 +326,7 @@ export default function NewScanPage() {
             </div>
             <div className="space-y-1.5">
               <label className="block font-medium">
-                Upload Burp XML File (.xml)
+                Upload Proxy XML File (.xml)
                 <input
                   type="file"
                   accept=".xml,text/xml,application/xml"
@@ -340,7 +340,7 @@ export default function NewScanPage() {
                 />
               </label>
               <label className="block">
-                Or Paste Burp XML
+                Or Paste Proxy XML
                 <textarea
                   rows={3}
                   value={burpImportXml}

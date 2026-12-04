@@ -124,17 +124,34 @@ class NetworkEventSchema(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
+class TimingBreakdownSchema(BaseModel):
+    avg: float = 0.0
+    min: float = 0.0
+    med: float = 0.0
+    max: float = 0.0
+    p90: float = 0.0
+    p95: float = 0.0
+
+
 class PerformanceMetricSchema(BaseModel):
     endpoint: str
     vus: int
+    vus_max: int = 0
     duration_seconds: int
     total_requests: int
     rps: float
+    iterations: int = 0
+    iterations_per_sec: float = 0.0
+    data_received_bytes: int = 0
+    data_received_rate_bps: float = 0.0
+    data_sent_bytes: int = 0
+    data_sent_rate_bps: float = 0.0
     p95_latency_ms: float
     avg_latency_ms: float
     error_rate_percent: float
     rate_limited_429_count: int = 0
     thresholds_passed: bool = True
+    timings: dict[str, TimingBreakdownSchema] = Field(default_factory=dict)
 
 
 class ReportSummarySchema(BaseModel):

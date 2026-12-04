@@ -36,9 +36,12 @@ export function TopNav() {
             href="/"
             className="flex items-center gap-2 text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100"
           >
-            <span className="inline-flex h-7 w-7 items-center justify-center rounded bg-accent text-xs font-mono font-bold text-white">
-              AS
-            </span>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/logo/7.png"
+              alt="aisec logo"
+              className="h-8 w-8 rounded object-contain"
+            />
             <span>aisec</span>
           </Link>
 

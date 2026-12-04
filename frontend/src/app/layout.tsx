@@ -4,7 +4,11 @@ import { TopNav } from "@/components/TopNav";
 
 export const metadata: Metadata = {
   title: "aisec | Self-Hosted Security & Performance Testing",
-  description: "Automated OWASP ZAP, Burp Adapter, sqlmap, and Grafana k6 security orchestration.",
+  description: "Self-hosted automated application security scanning, traffic analysis, and load testing.",
+  icons: {
+    icon: "/logo/logo.ico",
+    shortcut: "/logo/logo.ico",
+  },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

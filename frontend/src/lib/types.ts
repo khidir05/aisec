@@ -97,17 +97,34 @@ export interface NetworkEventItem {
   tags: string[];
 }
 
+export interface TimingBreakdown {
+  avg: number;
+  min: number;
+  med: number;
+  max: number;
+  p90: number;
+  p95: number;
+}
+
 export interface PerformanceMetricItem {
   endpoint: string;
   vus: number;
+  vus_max?: number;
   duration_seconds: number;
   total_requests: number;
   rps: number;
+  iterations?: number;
+  iterations_per_sec?: number;
+  data_received_bytes?: number;
+  data_received_rate_bps?: number;
+  data_sent_bytes?: number;
+  data_sent_rate_bps?: number;
   p95_latency_ms: number;
   avg_latency_ms: number;
   error_rate_percent: number;
   rate_limited_429_count: number;
   thresholds_passed: boolean;
+  timings?: Record<string, TimingBreakdown>;
 }
 
 export interface UnifiedReport {

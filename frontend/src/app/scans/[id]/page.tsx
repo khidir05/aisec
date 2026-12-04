@@ -1,6 +1,6 @@
 "use client";
 
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { CrucialKeyModal } from "@/components/CrucialKeyModal";
 import { DevToolsViewer } from "@/components/DevToolsViewer";
@@ -17,9 +17,11 @@ import type {
 
 export default function ScanDetailPage() {
   const params = useParams<{ id: string }>();
+  const router = useRouter();
   const scanId = params.id;
 
   const [scan, setScan] = useState<ScanJobItem | null>(null);
+  const scanState = scan?.state;
   const [report, setReport] = useState<UnifiedReport | null>(null);
   const [logs, setLogs] = useState<ScanLogItem[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
@@ -82,8 +84,8 @@ export default function ScanDetailPage() {
 
     const timer = setInterval(() => {
       if (
-        scan &&
-        !["COMPLETED", "FAILED", "CANCELLED"].includes(scan.state)
+        scanState &&
+        !["COMPLETED", "FAILED", "CANCELLED"].includes(scanState)
       ) {
         fetchAll();
       }
@@ -93,7 +95,7 @@ export default function ScanDetailPage() {
       clearInterval(timer);
       if (ws) ws.close();
     };
-  }, [scanId, scan?.state, fetchAll]);
+  }, [scanId, scanState, fetchAll]);
 
   const handleCrucialKeySubmit = async (payload: {
     mode: SecretMode;
@@ -188,6 +190,16 @@ export default function ScanDetailPage() {
               Cancel Scan
             </button>
           )}
+          <button
+            type="button"
+            onClick={async () => {
+              await api.deleteScan(scan.id);
+              router.push("/");
+            }}
+            className="min-h-[40px] rounded border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            Delete History
+          </button>
         </div>
       </div>
 

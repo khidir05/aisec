@@ -631,3 +631,60 @@ def test_secret_vault_fallback_consistent_across_instances():
     v2 = SecretVault(key_material="CHANGE_ME_GENERATE_32_BYTE_BASE64_KEY_HERE")
     token = v1.encrypt_dict({"bearer_token": "cross_container_secret"})
     assert v2.decrypt_dict(token) == {"bearer_token": "cross_container_secret"}
+
+
+def test_detailed_load_metrics_and_delete_scan_history():
+    import time
+
+    db_file = Path("test_aisec.db")
+    if db_file.exists():
+        db_file.unlink()
+
+    try:
+        with TestClient(app) as client:
+            start_resp = client.post(
+                "/api/scans/start",
+                json={
+                    "project_name": "Load & Delete Test",
+                    "target_url": "http://127.0.0.1:59998",
+                    "allowed_scopes": ["127.0.0.1:59998"],
+                    "authorization_confirmed": True,
+                    "default_secret_mode": "EPHEMERAL",
+                    "scan_config": {
+                        "enable_zap": False,
+                        "enable_sqlmap": False,
+                        "enable_k6": True,
+                    },
+                },
+            )
+            assert start_resp.status_code == 200
+            scan_id = start_resp.json()["id"]
+
+            state = ""
+            for _ in range(40):
+                state = client.get(f"/api/scans/{scan_id}").json()["state"]
+                if state == "SHOW_REPORTING":
+                    break
+                time.sleep(0.1)
+            assert state == "SHOW_REPORTING"
+
+            report = client.get(f"/api/scans/{scan_id}/report").json()
+            assert len(report["performance_metrics"]) == 1
+            perf = report["performance_metrics"][0]
+            assert perf["iterations"] == 120
+            assert perf["data_received_bytes"] == 245760
+            assert "http_req_duration" in perf["timings"]
+            assert perf["timings"]["http_req_duration"]["p95"] == 110.0
+
+            # Delete individual scan history
+            del_resp = client.delete(f"/api/scans/{scan_id}")
+            assert del_resp.status_code == 200
+            assert client.get(f"/api/scans/{scan_id}").status_code == 404
+
+            # Test bulk clear endpoint
+            clear_resp = client.delete("/api/scans")
+            assert clear_resp.status_code == 200
+            assert clear_resp.json()["status"] == "cleared"
+    finally:
+        if db_file.exists():
+            db_file.unlink()
