@@ -7,7 +7,7 @@ Self-hosted automated application security and performance testing platform (`We
 ### Option 1: One-Line Install with Pre-Built Images (No Source Code Required)
 End users only get `docker-compose.yml` + `.env` and run pre-built container images:
 ```bash
-curl -fsSL https://raw.githubusercontent.com/<OWNER>/aisec/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/khidir05/aisec/main/install.sh | bash
 ```
 Or manually with [docker-compose.dist.yml](docker-compose.dist.yml):
 ```bash

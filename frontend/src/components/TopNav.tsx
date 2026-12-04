@@ -42,7 +42,6 @@ export function TopNav() {
               alt="aisec logo"
               className="h-8 w-8 rounded object-contain"
             />
-            <span>aisec</span>
           </Link>
 
           <nav aria-label="Primary navigation" className="flex items-center gap-1">
