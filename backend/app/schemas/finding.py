@@ -57,6 +57,11 @@ class ScanParametersSchema(BaseModel):
     enable_proxy_capture: bool = True
     enable_sqlmap: bool = True
     enable_k6: bool = True
+    enable_deep_crawl: bool = True
+    crawl_max_depth: int = Field(default=0, ge=0, le=100)  # 0 = unlimited depth
+    crawl_max_pages: int = Field(default=500, ge=10, le=5000)
+    crawl_concurrency: int = Field(default=8, ge=1, le=20)
+    sqlmap_max_targets: int = Field(default=50, ge=1, le=200)
     rate_limit_rps: int = Field(default=10, ge=1, le=100)
     k6_vus: int = Field(default=15, ge=1, le=100)
     k6_duration_seconds: int = Field(default=15, ge=5, le=120)

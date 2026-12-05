@@ -20,6 +20,7 @@ from app.models.entities import AppSettings, Finding, NetworkEvent, ProjectCrede
 from app.orchestrator.logic_router import EndpointCandidate, LogicRouter
 from app.orchestrator.normalizer import ReportNormalizer
 from app.runners.burp_adapter import BurpAdapter
+from app.runners.crawler import canonicalize_url
 from app.runners.k6_runner import K6Runner
 from app.runners.proxy_adapter import ProxyAdapter
 from app.runners.sqlmap_runner import SqlmapRunner
@@ -104,7 +105,14 @@ async def run_phase_1(scan_id: str) -> None:
 
         if scan_cfg.get("enable_zap", True):
             zap = ZapRunner(redactor=redactor, log_sink=log_sink)
-            zap_res = await zap.run_discovery(scope_guard=scope_guard, enable_ajax_spider=scan_cfg.get("enable_ajax_spider", True))
+            zap_res = await zap.run_discovery(
+                scope_guard=scope_guard,
+                enable_ajax_spider=scan_cfg.get("enable_ajax_spider", True),
+                max_pages=int(scan_cfg.get("crawl_max_pages", 500)),
+                max_depth=int(scan_cfg.get("crawl_max_depth", 0)),
+                concurrency=int(scan_cfg.get("crawl_concurrency", 8)),
+                enable_deep_crawl=bool(scan_cfg.get("enable_deep_crawl", True)),
+            )
             raw_endpoints.extend(zap_res.endpoints)
             raw_findings.extend(zap_res.findings)
             errors.extend(zap_res.errors)
@@ -143,7 +151,10 @@ async def run_phase_1(scan_id: str) -> None:
         ]
 
         router = LogicRouter(scope_guard)
-        routing = router.classify_endpoints(candidates)
+        routing = router.classify_endpoints(
+            candidates,
+            max_sqlmap_targets=int(scan_cfg.get("sqlmap_max_targets", 50)),
+        )
 
         sqlmap_targets = [
             {"method": ep.method, "url": ep.url, "request_body": ep.request_body}
@@ -320,12 +331,79 @@ async def run_phase_2(scan_id: str) -> None:
 
         if scan_cfg.get("enable_zap", True):
             zap = ZapRunner(redactor=redactor, log_sink=log_sink)
-            zap_p2 = await zap.run_active_scan(scope_guard=scope_guard, auth_headers=auth_headers)
+            known_urls = [str(ep.get("url")) for ep in all_endpoints if ep.get("url")]
+            zap_p2 = await zap.run_active_scan(
+                scope_guard=scope_guard,
+                auth_headers=auth_headers,
+                enable_ajax_spider=scan_cfg.get("enable_ajax_spider", True),
+                seed_urls=known_urls,
+                max_pages=int(scan_cfg.get("crawl_max_pages", 500)),
+                max_depth=int(scan_cfg.get("crawl_max_depth", 0)),
+                concurrency=int(scan_cfg.get("crawl_concurrency", 8)),
+                enable_deep_crawl=bool(scan_cfg.get("enable_deep_crawl", True)),
+            )
             all_findings.extend(zap_p2.findings)
             all_endpoints.extend(zap_p2.endpoints)
             all_errors.extend(zap_p2.errors)
 
-        sqlmap_targets = list(phase1_ctx.get("sqlmap_targets") or [])
+        # Deduplicate merged Phase 1 + Phase 2 endpoints and re-classify newly discovered routes
+        deduped_endpoints: list[dict[str, Any]] = []
+        seen_ep_keys: set[tuple[str, str, int]] = set()
+        for ep in all_endpoints:
+            m = str(ep.get("method", "GET")).upper()
+            u = str(ep.get("url", target_url))
+            sc = int(ep.get("status_code", 0) or 0)
+            k = (m, canonicalize_url(u) or u, sc)
+            if k in seen_ep_keys:
+                continue
+            seen_ep_keys.add(k)
+            deduped_endpoints.append(ep)
+        all_endpoints = deduped_endpoints
+
+        p2_candidates = [
+            EndpointCandidate(
+                method=ep.get("method", "GET"),
+                url=ep.get("url", target_url),
+                status_code=int(ep.get("status_code", 200) or 200),
+                latency_ms=int(ep.get("latency_ms", 0) or 0),
+                source_tool=ep.get("source_tool", "zap"),
+                request_headers=ep.get("request_headers") or {},
+                request_body=ep.get("request_body", ""),
+                response_headers=ep.get("response_headers") or {},
+                response_snippet=ep.get("response_snippet", ""),
+                tags=list(ep.get("tags") or []),
+            )
+            for ep in all_endpoints
+        ]
+        p2_routing = LogicRouter(scope_guard).classify_endpoints(
+            p2_candidates,
+            max_sqlmap_targets=int(scan_cfg.get("sqlmap_max_targets", 50)),
+        )
+        for ep, cand in zip(all_endpoints, p2_candidates):
+            ep["tags"] = cand.tags
+
+        sqlmap_targets = [
+            {"method": ep.method, "url": ep.url, "request_body": ep.request_body}
+            for ep in p2_routing["sqlmap_targets"]
+        ]
+        k6_targets = [
+            {"method": ep.method, "url": ep.url}
+            for ep in p2_routing["k6_targets"]
+        ]
+        if not sqlmap_targets and phase1_ctx.get("sqlmap_targets"):
+            sqlmap_targets = list(phase1_ctx.get("sqlmap_targets") or [])
+        if not k6_targets and phase1_ctx.get("k6_targets"):
+            k6_targets = list(phase1_ctx.get("k6_targets") or [])
+
+        await _append_log(
+            scan_id,
+            ScanState.PROCESS_TESTING_CONTINUE.value,
+            "INFO",
+            "logic_router",
+            f"Phase 2 routing across {len(all_endpoints)} total endpoint(s): {len(sqlmap_targets)} sqlmap target(s), {len(k6_targets)} k6 target(s).",
+            redactor,
+        )
+
         if scan_cfg.get("enable_sqlmap", True):
             sqlmap = SqlmapRunner(redactor=redactor, log_sink=log_sink)
             sql_res = await sqlmap.run(
@@ -339,7 +417,8 @@ async def run_phase_2(scan_id: str) -> None:
             all_findings.extend(sql_res.findings)
             all_errors.extend(sql_res.errors)
 
-        k6_targets = list(phase1_ctx.get("k6_targets") or [{"method": "GET", "url": target_url}])
+        if not k6_targets:
+            k6_targets = [{"method": "GET", "url": target_url}]
         if scan_cfg.get("enable_k6", True):
             k6 = K6Runner(redactor=redactor, log_sink=log_sink)
             k6_res = await k6.run(

@@ -1,16 +1,18 @@
-//! Fast concurrent HTTP discovery, passive header checks, and HAR/Burp XML parsing in Rust.
+//! Fast concurrent deep HTTP discovery, passive checks, and HAR/Burp XML parsing in Rust.
 
 use crate::security::{is_url_in_scope, redact_text, REDACTED_MARKER};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 use url::Url;
 
 #[derive(Debug, Deserialize)]
@@ -21,11 +23,21 @@ pub struct DiscoverRequest {
     #[serde(default = "default_max_pages")]
     pub max_pages: usize,
     #[serde(default)]
+    pub max_depth: usize,
+    #[serde(default = "default_concurrency")]
+    pub concurrency: usize,
+    #[serde(default)]
     pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub seed_urls: Vec<String>,
 }
 
 fn default_max_pages() -> usize {
-    25
+    500
+}
+
+fn default_concurrency() -> usize {
+    8
 }
 
 #[derive(Debug, Serialize)]
@@ -52,14 +64,366 @@ pub struct ParseTrafficResponse {
     pub errors: Vec<String>,
 }
 
-fn link_regex() -> &'static Regex {
+const SKIP_EXTENSIONS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".bmp", ".tiff", ".avif", ".woff",
+    ".woff2", ".ttf", ".eot", ".otf", ".mp4", ".mp3", ".wav", ".ogg", ".webm", ".avi", ".mov",
+    ".pdf", ".zip", ".tar", ".gz", ".bz2", ".7z", ".rar", ".exe", ".dll", ".dmg", ".iso", ".css",
+    ".scss", ".less", ".map",
+];
+
+const JS_EXTENSIONS: &[&str] = &[".js", ".mjs", ".cjs"];
+
+const MIME_PREFIX_EXCLUSIONS: &[&str] = &[
+    "/application/",
+    "/text/",
+    "/image/",
+    "/font/",
+    "/audio/",
+    "/video/",
+    "/multipart/",
+    "/x-",
+];
+
+fn attr_link_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)(?:href|action|src)=["']([^"'#]+)["']"#).unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:href|action|src|data-url|data-href|data-src|data-endpoint|formaction|poster)\s*=\s*(?:["']([^"']+)["']|([^\s"'=<>`]+))"#).unwrap()
+    })
 }
 
-fn api_hint_regex() -> &'static Regex {
+fn meta_refresh_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"["'](/api/[^"'\s<>]+(?:\?[^"'\s<>]+)?)["']"#).unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["'][^"']*?url\s*=\s*([^"'\s;>]+)["']"#).unwrap()
+    })
+}
+
+fn js_call_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:fetch|axios\.(?:get|post|put|delete|patch|request)|\.open|\$\.(?:get|post|ajax)|router\.(?:push|replace)|navigate)\(\s*["']([^"'\s<>]+)["']"#).unwrap()
+    })
+}
+
+fn js_redirect_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:window\.)?location(?:\.href|\.assign|\.replace)?\s*=?\s*\(?\s*["']([^"'\s<>]+)["']"#).unwrap()
+    })
+}
+
+fn quoted_path_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"["'](/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.{}:-]+)*(?:\?[^"'\s<>]+)?)["']"#).unwrap()
+    })
+}
+
+fn abs_url_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)https?://[^\s"'`<>()\\{}\[\]]+"#).unwrap())
+}
+
+fn sitemap_loc_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)<loc>\s*([^<\s]+)\s*</loc>"#).unwrap())
+}
+
+fn form_block_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?is)<form\b([^>]*)>(.*?)</form>"#).unwrap())
+}
+
+fn form_action_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\baction\s*=\s*["']([^"']*)["']"#).unwrap())
+}
+
+fn form_method_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\bmethod\s*=\s*["']([^"']*)["']"#).unwrap())
+}
+
+fn input_name_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)<(?:input|select|textarea)\b[^>]*\bname\s*=\s*["']([^"']+)["']"#).unwrap())
+}
+
+fn sql_error_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(you have an error in your sql syntax|sqlite3\.operationalerror|pg::syntaxerror|ora-\d{5}|unclosed quotation mark after the character string|sqlstate\[\w+\])").unwrap()
+    })
+}
+
+fn stack_trace_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(traceback \(most recent call last\):|fatal error:.* on line \d+|exception in thread ["']\w+["'])"#).unwrap()
+    })
+}
+
+fn secret_leak_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|AKIA[0-9A-Z]{16})").unwrap()
+    })
+}
+
+fn is_skippable_static(url: &str) -> bool {
+    if let Ok(parsed) = Url::parse(url) {
+        let path = parsed.path().to_lowercase();
+        return SKIP_EXTENSIONS.iter().any(|ext| path.ends_with(ext));
+    }
+    false
+}
+
+fn is_javascript_url(url: &str) -> bool {
+    if let Ok(parsed) = Url::parse(url) {
+        let path = parsed.path().to_lowercase();
+        return JS_EXTENSIONS.iter().any(|ext| path.ends_with(ext));
+    }
+    false
+}
+
+fn canonicalize_url(raw: &str, base: Option<&Url>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("about:")
+        || lower.starts_with('#')
+    {
+        return None;
+    }
+
+    let mut parsed = match base {
+        Some(b) => b.join(trimmed).ok()?,
+        None => Url::parse(trimmed).ok()?,
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    parsed.set_fragment(None);
+
+    let segments: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() > 25 {
+        return None;
+    }
+    if segments.len() >= 5 {
+        let mut streak = 1usize;
+        for i in 1..segments.len() {
+            if segments[i] == segments[i - 1] {
+                streak += 1;
+                if streak > 3 {
+                    return None;
+                }
+            } else {
+                streak = 1;
+            }
+        }
+    }
+
+    let mut out = parsed.to_string();
+    if parsed.path() == "/" && parsed.query().is_none() && out.ends_with('/') {
+        out.pop();
+    }
+    if out.len() > 2048 {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_valid_js_path_hint(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    if lower.starts_with("//") || MIME_PREFIX_EXCLUSIONS.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+    if path.contains('*') || path.contains('\\') || path.contains("${") || path.contains('`') {
+        return false;
+    }
+    path.len() >= 2 && path.len() <= 300
+}
+
+fn parse_robots_lines(base: &Url, body: &str, scopes: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in body.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let Some((dir, val)) = line.split_once(':') else {
+            continue;
+        };
+        let d = dir.trim().to_lowercase();
+        let v = val.trim();
+        if v.is_empty() {
+            continue;
+        }
+        if d == "allow" || d == "disallow" {
+            let cleaned = v.split('*').next().unwrap_or("").trim_end_matches('$');
+            if cleaned.is_empty() || cleaned == "/" {
+                continue;
+            }
+            if let Some(c) = canonicalize_url(cleaned, Some(base)) {
+                if is_url_in_scope(&c, scopes) && !is_skippable_static(&c) {
+                    out.push(c);
+                }
+            }
+        } else if d == "sitemap" {
+            if let Some(c) = canonicalize_url(v, Some(base)) {
+                if is_url_in_scope(&c, scopes) {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_targets_from_body(
+    base_url: &str,
+    body: &str,
+    content_type: &str,
+    scopes: &[String],
+) -> (Vec<String>, Vec<String>, Vec<Value>) {
+    let mut raw_refs: Vec<String> = Vec::new();
+    let mut form_endpoints: Vec<Value> = Vec::new();
+    let Ok(base) = Url::parse(base_url) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+
+    let ct_lower = content_type.to_lowercase();
+    let sample_prefix: String = body.chars().take(1500).collect();
+    let sample_lower = sample_prefix.to_lowercase();
+    let is_html = ct_lower.contains("html")
+        || sample_lower.contains("<html")
+        || sample_lower.contains("<a ")
+        || sample_lower.contains("<form");
+    let is_js = ct_lower.contains("javascript") || is_javascript_url(base_url);
+    let is_xml = ct_lower.contains("xml") || sample_lower.contains("<urlset") || sample_lower.contains("<sitemapindex");
+
+    if is_html {
+        for cap in attr_link_regex().captures_iter(body) {
+            if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
+                raw_refs.push(m.as_str().to_string());
+            }
+        }
+        for cap in meta_refresh_regex().captures_iter(body) {
+            raw_refs.push(cap[1].to_string());
+        }
+        for cap in form_block_regex().captures_iter(body) {
+            let attrs = &cap[1];
+            let inner = &cap[2];
+            let action = form_action_regex()
+                .captures(attrs)
+                .map(|c| c[1].to_string())
+                .unwrap_or_else(|| base_url.to_string());
+            let method = form_method_regex()
+                .captures(attrs)
+                .map(|c| c[1].trim().to_uppercase())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "GET".to_string());
+            let has_password = inner.to_lowercase().contains("password");
+
+            let mut params: Vec<String> = Vec::new();
+            for icap in input_name_regex().captures_iter(inner) {
+                let name = icap[1].trim();
+                if !name.is_empty() {
+                    params.push(format!("{name}=test"));
+                }
+            }
+            let encoded = params.join("&");
+
+            if let Some(action_url) = canonicalize_url(&action, Some(&base)) {
+                if is_url_in_scope(&action_url, scopes) {
+                    if method == "GET" {
+                        if !encoded.is_empty() {
+                            let sep = if action_url.contains('?') { '&' } else { '?' };
+                            raw_refs.push(format!("{action_url}{sep}{encoded}"));
+                        } else {
+                            raw_refs.push(action_url);
+                        }
+                    } else {
+                        let tags = if has_password {
+                            vec!["form_discovery", "auth_wall"]
+                        } else {
+                            vec!["form_discovery"]
+                        };
+                        form_endpoints.push(json!({
+                            "source_tool": "rust-discover",
+                            "method": method,
+                            "url": action_url,
+                            "status_code": 200,
+                            "latency_ms": 0,
+                            "request_headers": { "Content-Type": "application/x-www-form-urlencoded" },
+                            "request_body": encoded,
+                            "response_headers": {},
+                            "response_snippet": if has_password { "<input type=\"password\">" } else { "" },
+                            "tags": tags,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    if is_html || is_js {
+        for cap in js_call_regex().captures_iter(body) {
+            raw_refs.push(cap[1].to_string());
+        }
+        for cap in js_redirect_regex().captures_iter(body) {
+            raw_refs.push(cap[1].to_string());
+        }
+        for cap in quoted_path_regex().captures_iter(body) {
+            let p = &cap[1];
+            if is_valid_js_path_hint(p) {
+                raw_refs.push(p.to_string());
+            }
+        }
+    }
+
+    if is_xml {
+        for cap in sitemap_loc_regex().captures_iter(body) {
+            raw_refs.push(cap[1].to_string());
+        }
+    }
+
+    for m in abs_url_regex().find_iter(body) {
+        let cleaned = m.as_str().trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | '\'' | '"'));
+        raw_refs.push(cleaned.to_string());
+    }
+
+    let mut urls = Vec::new();
+    let mut scripts = Vec::new();
+    let mut seen_u = HashSet::new();
+    let mut seen_s = HashSet::new();
+
+    for r in raw_refs {
+        let Some(canon) = canonicalize_url(&r, Some(&base)) else {
+            continue;
+        };
+        if !is_url_in_scope(&canon, scopes) {
+            continue;
+        }
+        if is_javascript_url(&canon) {
+            if seen_s.insert(canon.clone()) {
+                scripts.push(canon);
+            }
+            continue;
+        }
+        if is_skippable_static(&canon) {
+            continue;
+        }
+        if seen_u.insert(canon.clone()) {
+            urls.push(canon);
+        }
+    }
+
+    (urls, scripts, form_endpoints)
 }
 
 pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
@@ -73,9 +437,17 @@ pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
         req.allowed_scopes.clone()
     };
 
+    let mut default_headers = HeaderMap::new();
+    for (k, v) in &req.headers {
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+            default_headers.insert(hn, hv);
+        }
+    }
+
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(Policy::none())
+        .default_headers(default_headers)
         .build()
     {
         Ok(c) => c,
@@ -88,79 +460,309 @@ pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
         }
     };
 
-    let mut queue = VecDeque::new();
-    let mut visited = HashSet::new();
-    let max_pages = req.max_pages.clamp(1, 60);
-    queue.push_back(req.target_url.clone());
-
+    let max_pages = req.max_pages.clamp(1, 5000);
+    let max_depth = req.max_depth; // 0 = unlimited
+    let concurrency = req.concurrency.clamp(1, 20);
     let secrets: Vec<String> = req.headers.values().cloned().collect();
 
-    while let Some(url) = queue.pop_front() {
-        if visited.len() >= max_pages {
-            break;
+    let mut queue: VecDeque<(String, usize, bool)> = VecDeque::new();
+    let mut queued: HashSet<String> = HashSet::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut script_queue: VecDeque<String> = VecDeque::new();
+    let mut queued_scripts: HashSet<String> = HashSet::new();
+    let mut visited_scripts: HashSet<String> = HashSet::new();
+    let mut seen_forms: HashSet<(String, String)> = HashSet::new();
+    let mut header_check_count = 0usize;
+
+    let enqueue_url = |raw: &str,
+                       depth: usize,
+                       speculative: bool,
+                       queue: &mut VecDeque<(String, usize, bool)>,
+                       queued: &mut HashSet<String>,
+                       visited: &HashSet<String>,
+                       script_queue: &mut VecDeque<String>,
+                       queued_scripts: &mut HashSet<String>,
+                       visited_scripts: &HashSet<String>| {
+        if max_depth > 0 && depth > max_depth {
+            return;
         }
-        if visited.contains(&url) || !is_url_in_scope(&url, &scopes) {
-            continue;
+        let Some(canon) = canonicalize_url(raw, None) else {
+            return;
+        };
+        if !is_url_in_scope(&canon, &scopes) {
+            return;
         }
-        visited.insert(url.clone());
-
-        let mut builder = client.get(&url);
-        for (k, v) in &req.headers {
-            builder = builder.header(k, v);
-        }
-
-        let start = Instant::now();
-        match builder.send().await {
-            Ok(resp) => {
-                let latency_ms = start.elapsed().as_millis() as u64;
-                let status = resp.status().as_u16();
-                let mut resp_headers = HashMap::new();
-                for (hk, hv) in resp.headers() {
-                    if let Ok(val_str) = hv.to_str() {
-                        resp_headers.insert(hk.as_str().to_lowercase(), redact_text(val_str, &secrets));
-                    }
-                }
-                let body_text = resp.text().await.unwrap_or_default();
-                let snippet: String = body_text.chars().take(1200).collect();
-
-                if url == req.target_url {
-                    check_security_headers(&url, &resp_headers, &mut findings);
-                }
-
-                if let Ok(base) = Url::parse(&url) {
-                    for cap in link_regex().captures_iter(&body_text) {
-                        if let Ok(joined) = base.join(&cap[1]) {
-                            let next_url = joined.to_string();
-                            if is_url_in_scope(&next_url, &scopes) && !visited.contains(&next_url) {
-                                queue.push_back(next_url);
-                            }
-                        }
-                    }
-                    for cap in api_hint_regex().captures_iter(&body_text) {
-                        if let Ok(joined) = base.join(&cap[1]) {
-                            let next_url = joined.to_string();
-                            if is_url_in_scope(&next_url, &scopes) && !visited.contains(&next_url) {
-                                queue.push_back(next_url);
-                            }
-                        }
-                    }
-                }
-
-                endpoints.push(json!({
-                    "source_tool": "rust-discover",
-                    "method": "GET",
-                    "url": url,
-                    "status_code": status,
-                    "latency_ms": latency_ms,
-                    "request_headers": {},
-                    "request_body": "",
-                    "response_headers": resp_headers,
-                    "response_snippet": redact_text(&snippet.chars().take(800).collect::<String>(), &secrets),
-                    "tags": ["rust_discovery"],
-                }));
+        if is_javascript_url(&canon) {
+            if !visited_scripts.contains(&canon) && queued_scripts.insert(canon.clone()) {
+                script_queue.push_back(canon);
             }
-            Err(e) => {
-                errors.push(format!("Discovery failed on {url}: {e}"));
+            return;
+        }
+        if is_skippable_static(&canon) {
+            return;
+        }
+        if !visited.contains(&canon) && queued.insert(canon.clone()) {
+            queue.push_back((canon, depth, speculative));
+        }
+    };
+
+    if req.seed_urls.is_empty() {
+        enqueue_url(
+            &req.target_url,
+            0,
+            false,
+            &mut queue,
+            &mut queued,
+            &visited,
+            &mut script_queue,
+            &mut queued_scripts,
+            &visited_scripts,
+        );
+    } else {
+        for s in &req.seed_urls {
+            enqueue_url(
+                s,
+                0,
+                false,
+                &mut queue,
+                &mut queued,
+                &visited,
+                &mut script_queue,
+                &mut queued_scripts,
+                &visited_scripts,
+            );
+        }
+    }
+
+    if let Ok(parsed_target) = Url::parse(&req.target_url) {
+        if let Some(host) = parsed_target.host_str() {
+            let origin = match parsed_target.port() {
+                Some(p) => format!("{}://{}:{}", parsed_target.scheme(), host, p),
+                None => format!("{}://{}", parsed_target.scheme(), host),
+            };
+            enqueue_url(
+                &format!("{origin}/robots.txt"),
+                0,
+                true,
+                &mut queue,
+                &mut queued,
+                &visited,
+                &mut script_queue,
+                &mut queued_scripts,
+                &visited_scripts,
+            );
+            enqueue_url(
+                &format!("{origin}/sitemap.xml"),
+                0,
+                true,
+                &mut queue,
+                &mut queued,
+                &visited,
+                &mut script_queue,
+                &mut queued_scripts,
+                &visited_scripts,
+            );
+        }
+    }
+
+    let primary_canon = canonicalize_url(&req.target_url, None).unwrap_or_else(|| req.target_url.clone());
+    let max_scripts = 120usize;
+
+    while (!queue.is_empty() && visited.len() < max_pages)
+        || (!script_queue.is_empty() && visited_scripts.len() < max_scripts && visited.len() < max_pages)
+    {
+        let mut join_set = JoinSet::new();
+        while !queue.is_empty() && visited.len() < max_pages && join_set.len() < concurrency {
+            let Some((url, depth, speculative)) = queue.pop_front() else {
+                break;
+            };
+            if !visited.insert(url.clone()) {
+                continue;
+            }
+            let c = client.clone();
+            join_set.spawn(async move {
+                let start = Instant::now();
+                let res = c.get(&url).send().await;
+                let latency_ms = start.elapsed().as_millis() as u64;
+                (url, depth, speculative, latency_ms, res)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            let Ok((url, depth, speculative, latency_ms, res)) = joined else {
+                continue;
+            };
+            match res {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if speculative && status >= 400 {
+                        continue;
+                    }
+                    let mut resp_headers = HashMap::new();
+                    let mut set_cookies = Vec::new();
+                    for (hk, hv) in resp.headers() {
+                        if let Ok(val_str) = hv.to_str() {
+                            let lower_k = hk.as_str().to_lowercase();
+                            if lower_k == "set-cookie" {
+                                set_cookies.push(val_str.to_string());
+                            }
+                            resp_headers.insert(lower_k, redact_text(val_str, &secrets));
+                        }
+                    }
+                    let content_type = resp_headers.get("content-type").cloned().unwrap_or_default();
+                    let body_text = resp.text().await.unwrap_or_default();
+                    let snippet: String = body_text.chars().take(800).collect();
+
+                    let is_primary = url == primary_canon;
+                    run_passive_checks(
+                        &url,
+                        status,
+                        &resp_headers,
+                        &set_cookies,
+                        &body_text,
+                        is_primary,
+                        &mut header_check_count,
+                        &secrets,
+                        &mut findings,
+                    );
+
+                    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                        if let Some(loc) = resp_headers.get("location") {
+                            if let Ok(base) = Url::parse(&url) {
+                                if let Some(resolved) = canonicalize_url(loc, Some(&base)) {
+                                    enqueue_url(
+                                        &resolved,
+                                        depth + 1,
+                                        false,
+                                        &mut queue,
+                                        &mut queued,
+                                        &visited,
+                                        &mut script_queue,
+                                        &mut queued_scripts,
+                                        &visited_scripts,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if url.to_lowercase().ends_with("/robots.txt") && status < 400 {
+                        if let Ok(base) = Url::parse(&url) {
+                            for r_url in parse_robots_lines(&base, &body_text, &scopes) {
+                                enqueue_url(
+                                    &r_url,
+                                    depth + 1,
+                                    false,
+                                    &mut queue,
+                                    &mut queued,
+                                    &visited,
+                                    &mut script_queue,
+                                    &mut queued_scripts,
+                                    &visited_scripts,
+                                );
+                            }
+                        }
+                    }
+
+                    if !body_text.is_empty() {
+                        let (next_urls, next_scripts, forms) =
+                            extract_targets_from_body(&url, &body_text, &content_type, &scopes);
+                        for nu in next_urls {
+                            enqueue_url(
+                                &nu,
+                                depth + 1,
+                                false,
+                                &mut queue,
+                                &mut queued,
+                                &visited,
+                                &mut script_queue,
+                                &mut queued_scripts,
+                                &visited_scripts,
+                            );
+                        }
+                        for su in next_scripts {
+                            if !visited_scripts.contains(&su) && queued_scripts.insert(su.clone()) {
+                                script_queue.push_back(su);
+                            }
+                        }
+                        for form_ep in forms {
+                            let fm = form_ep.get("method").and_then(|v| v.as_str()).unwrap_or("POST").to_string();
+                            let fu = form_ep.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            if !fu.is_empty() && seen_forms.insert((fm, fu)) {
+                                endpoints.push(form_ep);
+                            }
+                        }
+                    }
+
+                    endpoints.push(json!({
+                        "source_tool": "rust-discover",
+                        "method": "GET",
+                        "url": url,
+                        "status_code": status,
+                        "latency_ms": latency_ms,
+                        "request_headers": {},
+                        "request_body": "",
+                        "response_headers": resp_headers,
+                        "response_snippet": redact_text(&snippet, &secrets),
+                        "tags": ["rust_discovery", format!("depth_{depth}")],
+                    }));
+                }
+                Err(e) => {
+                    if !speculative {
+                        errors.push(format!("Discovery failed on {url}: {e}"));
+                    }
+                }
+            }
+        }
+
+        let mut script_set = JoinSet::new();
+        while !script_queue.is_empty() && visited_scripts.len() < max_scripts && script_set.len() < concurrency {
+            let Some(su) = script_queue.pop_front() else {
+                break;
+            };
+            if !visited_scripts.insert(su.clone()) {
+                continue;
+            }
+            let c = client.clone();
+            script_set.spawn(async move {
+                let res = c.get(&su).send().await;
+                (su, res)
+            });
+        }
+
+        while let Some(joined) = script_set.join_next().await {
+            let Ok((su, Ok(resp))) = joined else {
+                continue;
+            };
+            if resp.status().as_u16() >= 400 {
+                continue;
+            }
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/javascript")
+                .to_string();
+            let text = resp.text().await.unwrap_or_default();
+            let clipped: String = text.chars().take(400_000).collect();
+            let (next_urls, next_scripts, _) = extract_targets_from_body(&su, &clipped, &ct, &scopes);
+            for nu in next_urls {
+                enqueue_url(
+                    &nu,
+                    1,
+                    false,
+                    &mut queue,
+                    &mut queued,
+                    &visited,
+                    &mut script_queue,
+                    &mut queued_scripts,
+                    &visited_scripts,
+                );
+            }
+            for nsu in next_scripts {
+                if !visited_scripts.contains(&nsu) && queued_scripts.insert(nsu.clone()) {
+                    script_queue.push_back(nsu);
+                }
             }
         }
     }
@@ -169,6 +771,130 @@ pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
         endpoints,
         findings,
         errors,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_passive_checks(
+    url: &str,
+    _status: u16,
+    headers: &HashMap<String, String>,
+    set_cookies: &[String],
+    body: &str,
+    is_primary: bool,
+    header_check_count: &mut usize,
+    secrets: &[String],
+    findings: &mut Vec<Value>,
+) {
+    let ct = headers.get("content-type").map(|s| s.to_lowercase()).unwrap_or_default();
+    if (is_primary || ct.contains("text/html")) && *header_check_count < 15 {
+        *header_check_count += 1;
+        check_security_headers(url, headers, findings);
+    }
+
+    for cookie_hdr in set_cookies {
+        let name = cookie_hdr.split('=').next().unwrap_or("cookie").trim();
+        let lower_c = cookie_hdr.to_lowercase();
+        if !lower_c.contains("httponly") {
+            findings.push(json!({
+                "source_tool": "rust-discover",
+                "category": "Session Management",
+                "severity": "LOW",
+                "title": format!("Cookie Without HttpOnly Flag ({name})"),
+                "endpoint": url,
+                "parameter": name,
+                "description": format!("Set-Cookie for '{name}' on {url} is missing the HttpOnly attribute."),
+                "remediation": "Set the HttpOnly flag on sensitive session cookies.",
+                "evidence": { "cookie": name },
+                "raw_tool_output": "Passive check: missing HttpOnly attribute",
+            }));
+        }
+    }
+
+    let acao = headers.get("access-control-allow-origin").map(|s| s.trim()).unwrap_or("");
+    let acac = headers
+        .get("access-control-allow-credentials")
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    if acao == "*" && acac == "true" {
+        findings.push(json!({
+            "source_tool": "rust-discover",
+            "category": "CORS Misconfiguration",
+            "severity": "HIGH",
+            "title": "Wildcard CORS With Credentials Enabled",
+            "endpoint": url,
+            "parameter": "Access-Control-Allow-Origin",
+            "description": format!("{url} sets Access-Control-Allow-Origin: * alongside Access-Control-Allow-Credentials: true."),
+            "remediation": "Restrict Access-Control-Allow-Origin to trusted origins.",
+            "evidence": { "acao": acao, "acac": acac },
+            "raw_tool_output": format!("ACAO={acao}; ACAC={acac}"),
+        }));
+    }
+
+    if !body.is_empty() {
+        let sample: String = body.chars().take(100_000).collect();
+        if let Some(m) = sql_error_regex().find(&sample) {
+            let matched_short: String = m.as_str().chars().take(120).collect();
+            let matched_raw: String = m.as_str().chars().take(300).collect();
+            findings.push(json!({
+                "source_tool": "rust-discover",
+                "category": "Information Disclosure",
+                "severity": "HIGH",
+                "title": "Database Error Message Disclosure",
+                "endpoint": url,
+                "parameter": Value::Null,
+                "description": format!("Response from {url} exposes database error details."),
+                "remediation": "Handle database exceptions gracefully and suppress raw SQL errors.",
+                "evidence": { "matched": matched_short },
+                "raw_tool_output": matched_raw,
+            }));
+        }
+        if let Some(m) = stack_trace_regex().find(&sample) {
+            let matched_short: String = m.as_str().chars().take(120).collect();
+            let matched_raw: String = m.as_str().chars().take(300).collect();
+            findings.push(json!({
+                "source_tool": "rust-discover",
+                "category": "Information Disclosure",
+                "severity": "MEDIUM",
+                "title": "Application Stack Trace Disclosure",
+                "endpoint": url,
+                "parameter": Value::Null,
+                "description": format!("Response from {url} exposes an internal stack trace."),
+                "remediation": "Disable verbose error/debug output in production.",
+                "evidence": { "matched": matched_short },
+                "raw_tool_output": matched_raw,
+            }));
+        }
+        if let Some(m) = secret_leak_regex().find(&sample) {
+            let matched_short: String = m.as_str().chars().take(120).collect();
+            findings.push(json!({
+                "source_tool": "rust-discover",
+                "category": "Sensitive Data Exposure",
+                "severity": "CRITICAL",
+                "title": "Exposed Private Key or Cloud Credential",
+                "endpoint": url,
+                "parameter": Value::Null,
+                "description": format!("Response from {url} appears to expose sensitive credential material."),
+                "remediation": "Revoke exposed secrets and remove them from web responses.",
+                "evidence": {},
+                "raw_tool_output": redact_text(&matched_short, secrets),
+            }));
+        }
+        let sample_lower = sample.to_lowercase();
+        if sample_lower.contains("<title>index of /") || sample_lower.contains("directory listing for /") {
+            findings.push(json!({
+                "source_tool": "rust-discover",
+                "category": "Security Misconfiguration",
+                "severity": "MEDIUM",
+                "title": "Directory Listing Enabled",
+                "endpoint": url,
+                "parameter": Value::Null,
+                "description": format!("Directory indexing appears enabled at {url}."),
+                "remediation": "Disable auto-index / directory listing on web servers.",
+                "evidence": { "url": url },
+                "raw_tool_output": "Passive check: directory index detected",
+            }));
+        }
     }
 }
 
@@ -221,7 +947,7 @@ pub fn parse_traffic(req: ParseTrafficRequest) -> ParseTrafficResponse {
         match serde_json::from_str::<Value>(har) {
             Ok(data) => {
                 if let Some(entries) = data.pointer("/log/entries").and_then(|v| v.as_array()) {
-                    for entry in entries.iter().take(300) {
+                    for entry in entries.iter().take(500) {
                         let url = entry.pointer("/request/url").and_then(|v| v.as_str()).unwrap_or("");
                         if url.is_empty() || !is_url_in_scope(url, &req.allowed_scopes) {
                             continue;

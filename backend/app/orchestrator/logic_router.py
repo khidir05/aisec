@@ -76,8 +76,10 @@ class LogicRouter:
             if any(hint in path_lower for hint in DATA_PATH_HINTS) and "application/json" in content_type:
                 return True
 
-        if method in {"POST", "PUT"} and endpoint.request_body and "=" in endpoint.request_body:
-            return True
+        if method in {"POST", "PUT", "PATCH"} and endpoint.request_body:
+            body_stripped = endpoint.request_body.strip()
+            if "=" in body_stripped or body_stripped.startswith("{"):
+                return True
 
         return False
 
@@ -130,7 +132,12 @@ class LogicRouter:
             "trigger_endpoints": triggers[:10],
         }
 
-    def classify_endpoints(self, endpoints: list[EndpointCandidate]) -> dict[str, Any]:
+    def classify_endpoints(
+        self,
+        endpoints: list[EndpointCandidate],
+        max_sqlmap_targets: int = 50,
+        max_k6_targets: int = 5,
+    ) -> dict[str, Any]:
         """Tag endpoints and select sqlmap & k6 targets."""
         sqlmap_targets: list[EndpointCandidate] = []
         seen_sqlmap: set[str] = set()
@@ -147,17 +154,17 @@ class LogicRouter:
                     sqlmap_targets.append(ep)
 
         needs_key, prompt_context = self.detect_auth_requirement(endpoints)
-        k6_targets = self.select_k6_targets(endpoints)
+        k6_targets = self.select_k6_targets(endpoints, limit=max_k6_targets)
 
         return {
-            "sqlmap_targets": sqlmap_targets[:15],  # Bounded for safe automated run
+            "sqlmap_targets": sqlmap_targets[: max(1, max_sqlmap_targets)],
             "k6_targets": k6_targets,
             "needs_crucial_key": needs_key,
             "crucial_key_prompt": prompt_context,
         }
 
-    def select_k6_targets(self, endpoints: list[EndpointCandidate]) -> list[EndpointCandidate]:
-        """Select up to 3 high-value endpoints for load, spike, and rate-limit testing."""
+    def select_k6_targets(self, endpoints: list[EndpointCandidate], limit: int = 5) -> list[EndpointCandidate]:
+        """Select up to `limit` high-value endpoints for load, spike, and rate-limit testing."""
         selected: list[EndpointCandidate] = []
         seen_urls: set[str] = set()
 
@@ -171,7 +178,7 @@ class LogicRouter:
             if "get_data" in ep.tags or ep.status_code < 400:
                 seen_urls.add(ep.url)
                 selected.append(ep)
-            if len(selected) >= 3:
+            if len(selected) >= max(1, limit):
                 break
 
         if not selected:

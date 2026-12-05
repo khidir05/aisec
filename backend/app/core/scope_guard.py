@@ -70,7 +70,13 @@ class ScopeGuard:
 
         for scope in self.allowed_scopes:
             if scope.startswith("http://") or scope.startswith("https://"):
-                if full_lower.startswith(scope.rstrip("/")):
+                base = scope.rstrip("/")
+                if (
+                    full_lower == base
+                    or full_lower.startswith(f"{base}/")
+                    or full_lower.startswith(f"{base}?")
+                    or full_lower.startswith(f"{base}#")
+                ):
                     return True
             elif scope.startswith("*."):
                 suffix = scope[1:]

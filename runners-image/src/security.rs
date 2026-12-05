@@ -65,7 +65,12 @@ pub fn is_url_in_scope(candidate: &str, allowed_scopes: &[String]) -> bool {
             continue;
         }
         if s.starts_with("http://") || s.starts_with("https://") {
-            if full_lower.starts_with(s.trim_end_matches('/')) {
+            let base = s.trim_end_matches('/');
+            if full_lower == base
+                || full_lower.starts_with(&format!("{base}/"))
+                || full_lower.starts_with(&format!("{base}?"))
+                || full_lower.starts_with(&format!("{base}#"))
+            {
                 return true;
             }
         } else if let Some(rest) = s.strip_prefix("*.") {

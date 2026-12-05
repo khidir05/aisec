@@ -50,7 +50,16 @@ def test_scope_guard_validation_and_clamping():
     )
     assert guard.is_url_in_scope("http://localhost:3001/rest/products/search?q=apple")
     assert guard.is_url_in_scope("http://api.local/v1/items")
+    assert not guard.is_url_in_scope("http://api.local/v10/items")
     assert not guard.is_url_in_scope("https://evil.example.com/steal")
+
+    prefix_guard = ScopeGuard(
+        target_url="https://123.com",
+        allowed_scopes=["https://123.com"],
+        authorization_confirmed=True,
+    )
+    assert prefix_guard.is_url_in_scope("https://123.com/dashboard")
+    assert not prefix_guard.is_url_in_scope("https://123.com.evil.com/phish")
 
     vus, dur = guard.clamp_k6_params(9999, 9999)
     assert vus <= 50 and dur <= 60
@@ -686,5 +695,225 @@ def test_detailed_load_metrics_and_delete_scan_history():
             assert clear_resp.status_code == 200
             assert clear_resp.json()["status"] == "cleared"
     finally:
+        if db_file.exists():
+            db_file.unlink()
+
+
+def test_deep_recursive_crawl_and_post_auth_url_discovery():
+    """Verify single-URL deep crawling across redirects, JS routes, forms, robots/sitemap, and post-login nested URLs."""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    class DeepAppHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            auth = self.headers.get("Authorization", "")
+
+            if path == "/":
+                self.send_response(302)
+                self.send_header("Location", "/portal")
+                self.end_headers()
+            elif path == "/robots.txt":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"User-agent: *\nDisallow: /hidden-from-robots\n")
+            elif path == "/sitemap.xml":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.end_headers()
+                self.wfile.write(b"<urlset><url><loc>/sitemap-page</loc></url></urlset>")
+            elif path == "/hidden-from-robots" or path == "/sitemap-page":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><body>Discovered via metadata</body></html>")
+            elif path == "/portal":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(
+                    b'<html><body><img src="/assets/logo.png"><script src="/static/app.js"></script>'
+                    b'<a href="/portal/level2">L2</a><a href="/dashboard">Dashboard</a></body></html>'
+                )
+            elif path == "/static/app.js":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.end_headers()
+                self.wfile.write(b'fetch("/api/v1/catalog?cat=all");')
+            elif path == "/api/v1/catalog":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"items":[]}')
+            elif path == "/portal/level2":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(
+                    b'<html><body><a href="/portal/level3">L3</a>'
+                    b'<form action="/search" method="GET"><input name="q" value="hello"></form></body></html>'
+                )
+            elif path == "/search":
+                q_val = (qs.get("q") or [""])[0]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(f"<html><body>Results for: {q_val}</body></html>".encode("utf-8"))
+            elif path == "/portal/level3":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b'<html><body><a href="sub/level4">L4</a></body></html>')
+            elif path == "/portal/sub/level4":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b'<html><body><a href="../level5?item=99">L5</a></body></html>')
+            elif path == "/portal/level5":
+                self.send_response(500)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><body>You have an error in your SQL syntax near '99'</body></html>")
+            elif path == "/dashboard":
+                if auth == "Bearer deep_auth_token_777":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b'<html><body><a href="/admin/panel">Admin Panel</a></body></html>')
+                else:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", "Bearer")
+                    self.end_headers()
+                    self.wfile.write(b"Unauthorized")
+            elif path == "/admin/panel":
+                if auth == "Bearer deep_auth_token_777":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(
+                        b'<html><body><a href="/admin/users?role=superadmin">Users</a>'
+                        b'<script src="/admin/audit.js"></script></body></html>'
+                    )
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+            elif path == "/admin/audit.js":
+                if auth == "Bearer deep_auth_token_777":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript")
+                    self.end_headers()
+                    self.wfile.write(b'axios.get("/api/admin/export?format=csv");')
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+            elif path == "/admin/users" or path == "/api/admin/export":
+                if auth == "Bearer deep_auth_token_777":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":true}')
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), DeepAppHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    db_file = Path("test_aisec.db")
+    if db_file.exists():
+        db_file.unlink()
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with TestClient(app) as client:
+            start_resp = client.post(
+                "/api/scans/start",
+                json={
+                    "project_name": "Deep Crawl Test",
+                    "target_url": base_url,
+                    "allowed_scopes": [f"127.0.0.1:{port}"],
+                    "authorization_confirmed": True,
+                    "default_secret_mode": "EPHEMERAL",
+                    "scan_config": {
+                        "enable_zap": True,
+                        "enable_sqlmap": True,
+                        "enable_k6": False,
+                    },
+                },
+            )
+            assert start_resp.status_code == 200
+            scan_id = start_resp.json()["id"]
+
+            state = ""
+            for _ in range(50):
+                state = client.get(f"/api/scans/{scan_id}").json()["state"]
+                if state == "WAITING_CRUCIAL_KEY":
+                    break
+                time.sleep(0.1)
+            assert state == "WAITING_CRUCIAL_KEY"
+
+            res = client.post(
+                f"/api/scans/{scan_id}/crucial-key",
+                json={
+                    "mode": "EPHEMERAL",
+                    "skip": False,
+                    "credentials": {"bearer_token": "deep_auth_token_777"},
+                },
+            )
+            assert res.status_code == 200
+
+            for _ in range(60):
+                state = client.get(f"/api/scans/{scan_id}").json()["state"]
+                if state == "SHOW_REPORTING":
+                    break
+                time.sleep(0.1)
+            assert state == "SHOW_REPORTING"
+
+            report = client.get(f"/api/scans/{scan_id}/report").json()
+            discovered_urls = {ep["url"] for ep in report["endpoints"]}
+
+            expected_urls = {
+                base_url,
+                f"{base_url}/portal",
+                f"{base_url}/hidden-from-robots",
+                f"{base_url}/sitemap-page",
+                f"{base_url}/api/v1/catalog?cat=all",
+                f"{base_url}/portal/level2",
+                f"{base_url}/search?q=hello",
+                f"{base_url}/portal/level3",
+                f"{base_url}/portal/sub/level4",
+                f"{base_url}/portal/level5?item=99",
+                f"{base_url}/dashboard",
+                f"{base_url}/admin/panel",
+                f"{base_url}/admin/users?role=superadmin",
+                f"{base_url}/api/admin/export?format=csv",
+            }
+            for expected in expected_urls:
+                assert expected in discovered_urls, f"Missing crawled URL: {expected} in {discovered_urls}"
+
+            # Static image assets must be skipped from crawl budget
+            assert f"{base_url}/assets/logo.png" not in discovered_urls
+
+            # Both Phase 1 SQL error / Phase 2 reflection findings and Phase 2 post-auth sqlmap candidates must be recorded
+            finding_titles = [f["title"] for f in report["findings"]]
+            assert "Database Error Message Disclosure" in finding_titles
+            assert any("Unencoded HTML Reflection" in t for t in finding_titles)
+            assert report["summary"]["sqlmap_candidates"] >= 4
+    finally:
+        server.shutdown()
+        server.server_close()
         if db_file.exists():
             db_file.unlink()

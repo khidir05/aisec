@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.core.security import LogRedactor
+from app.runners.crawler import canonicalize_url
 from app.schemas.finding import (
     FindingSchema,
     NetworkEventSchema,
@@ -78,15 +79,24 @@ class ReportNormalizer:
             )
 
         endpoints_out: list[NetworkEventSchema] = []
-        for idx, ep in enumerate(raw_endpoints):
+        seen_ep_keys: set[tuple[str, str, int]] = set()
+        for ep in raw_endpoints:
             safe_ep = self.redactor.redact_obj(ep)
+            method = str(safe_ep.get("method", "GET")).upper()
+            url = str(safe_ep.get("url", target_url))
+            status_code = int(safe_ep.get("status_code", 0) or 0)
+            dedup_ep_key = (method, canonicalize_url(url) or url, status_code)
+            if dedup_ep_key in seen_ep_keys:
+                continue
+            seen_ep_keys.add(dedup_ep_key)
+
             endpoints_out.append(
                 NetworkEventSchema(
-                    id=f"N-{idx + 1:03d}",
+                    id=f"N-{len(endpoints_out) + 1:03d}",
                     source_tool=str(safe_ep.get("source_tool", "zap")),
-                    method=str(safe_ep.get("method", "GET")).upper(),
-                    url=str(safe_ep.get("url", target_url)),
-                    status_code=int(safe_ep.get("status_code", 0) or 0),
+                    method=method,
+                    url=url,
+                    status_code=status_code,
                     latency_ms=int(safe_ep.get("latency_ms", 0) or 0),
                     request_headers=safe_ep.get("request_headers") or {},
                     request_body=str(safe_ep.get("request_body", "")),
