@@ -22,6 +22,7 @@ const SEVERITY_BADGE: Record<Severity, string> = {
 
 const TOOL_LABEL: Record<string, string> = {
   zap: "Web Scanner",
+  playwright: "Browser Explorer",
   sqlmap: "SQL Probe",
   burp: "Traffic Import",
   k6: "Load Engine",

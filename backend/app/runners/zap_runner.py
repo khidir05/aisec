@@ -13,6 +13,7 @@ from app.core.config import get_settings
 from app.core.scope_guard import ScopeGuard
 from app.core.security import LogRedactor
 from app.runners.base_runner import BaseRunner, LogSink, RunnerResult
+from app.runners.browser_crawler import PlaywrightBrowserCrawler
 from app.runners.crawler import DeepCrawler, canonicalize_url
 
 
@@ -187,6 +188,8 @@ class ZapRunner(BaseRunner):
                 max_depth=int(kwargs.get("max_depth", 0)),
                 concurrency=int(kwargs.get("concurrency", 8)),
                 enable_deep_crawl=bool(kwargs.get("enable_deep_crawl", True)),
+                enable_browser_crawl=bool(kwargs.get("enable_browser_crawl", True)),
+                browser_max_pages=int(kwargs.get("browser_max_pages", 200)),
             )
         return await self.run_discovery(
             scope_guard=kwargs["scope_guard"],
@@ -195,7 +198,63 @@ class ZapRunner(BaseRunner):
             max_depth=int(kwargs.get("max_depth", 0)),
             concurrency=int(kwargs.get("concurrency", 8)),
             enable_deep_crawl=bool(kwargs.get("enable_deep_crawl", True)),
+            enable_browser_crawl=bool(kwargs.get("enable_browser_crawl", True)),
+            browser_max_pages=int(kwargs.get("browser_max_pages", 200)),
         )
+
+    @staticmethod
+    def _browser_seed_urls(target: str, endpoints: list[dict[str, Any]], extra_seeds: list[str] | None = None) -> list[str]:
+        seeds: list[str] = [target]
+        for s in extra_seeds or []:
+            if s:
+                seeds.append(s)
+        for ep in endpoints:
+            if ep.get("method") != "GET" or not ep.get("url"):
+                continue
+            ct = str((ep.get("response_headers") or {}).get("content-type", "")).lower()
+            tags = ep.get("tags") or []
+            if "xhr_api" in tags:
+                continue
+            if ct and ("json" in ct or "xml" in ct or "text/plain" in ct) and ep.get("status_code", 200) < 300:
+                continue
+            seeds.append(ep["url"])
+        return list(dict.fromkeys(seeds))
+
+    async def _run_browser_crawl(
+        self,
+        scope_guard: ScopeGuard,
+        result: RunnerResult,
+        seed_urls: list[str],
+        auth_headers: dict[str, str] | None,
+        browser_max_pages: int,
+        max_depth: int,
+        extra_tags: list[str],
+    ) -> list[str]:
+        browser = PlaywrightBrowserCrawler(
+            scope_guard=scope_guard,
+            redactor=self.redactor,
+            log_sink=self._log_sink,
+            source_tool="playwright",
+        )
+        b_res = await browser.crawl(
+            seed_urls=seed_urls,
+            auth_headers=auth_headers,
+            max_pages=browser_max_pages,
+            max_depth=max_depth,
+            extra_tags=extra_tags,
+        )
+        new_urls: list[str] = []
+        existing_keys = {(e.get("method"), canonicalize_url(e.get("url", "")) or e.get("url"), e.get("status_code")) for e in result.endpoints}
+        for ep in b_res.endpoints:
+            key = (ep.get("method"), canonicalize_url(ep.get("url", "")) or ep.get("url"), ep.get("status_code"))
+            if key not in existing_keys:
+                existing_keys.add(key)
+                result.endpoints.append(ep)
+                if ep.get("method") == "GET" and ep.get("url"):
+                    new_urls.append(ep["url"])
+        result.findings.extend(b_res.findings)
+        result.errors.extend(b_res.errors)
+        return new_urls
 
     async def run_discovery(
         self,
@@ -205,8 +264,10 @@ class ZapRunner(BaseRunner):
         max_depth: int = 0,
         concurrency: int = 8,
         enable_deep_crawl: bool = True,
+        enable_browser_crawl: bool = True,
+        browser_max_pages: int = 200,
     ) -> RunnerResult:
-        """Phase 1: Traditional Spider + AJAX Spider + Deep Crawler + Passive Scan."""
+        """Phase 1: Traditional Spider + AJAX Spider + Deep Crawler + Playwright Browser Explorer."""
         result = RunnerResult(source_tool=self.tool_name)
         target = scope_guard.target_url
 
@@ -228,16 +289,29 @@ class ZapRunner(BaseRunner):
                         )
                         result.findings.extend(deep_res.findings)
                         result.errors.extend(deep_res.errors)
-                        seen_zap_urls: set[str] = set()
-                        for ep in deep_res.endpoints:
-                            ep_url = ep.get("url", "")
-                            if ep.get("method") == "GET" and ep_url and ep_url not in seen_zap_urls:
-                                seen_zap_urls.add(ep_url)
-                                try:
-                                    await self._zap_get(client, "/JSON/core/action/accessUrl/", {"url": ep_url, "followRedirects": "false"})
-                                except Exception:
-                                    pass
                         result.endpoints.extend(deep_res.endpoints)
+
+                    if enable_browser_crawl:
+                        b_seeds = self._browser_seed_urls(target, result.endpoints)
+                        await self._run_browser_crawl(
+                            scope_guard=scope_guard,
+                            result=result,
+                            seed_urls=b_seeds,
+                            auth_headers=None,
+                            browser_max_pages=browser_max_pages,
+                            max_depth=max_depth,
+                            extra_tags=["browser_crawl"],
+                        )
+
+                    seen_zap_urls: set[str] = set()
+                    for ep in result.endpoints:
+                        ep_url = ep.get("url", "")
+                        if ep.get("method") == "GET" and ep_url and ep_url not in seen_zap_urls:
+                            seen_zap_urls.add(ep_url)
+                            try:
+                                await self._zap_get(client, "/JSON/core/action/accessUrl/", {"url": ep_url, "followRedirects": "false"})
+                            except Exception:
+                                pass
 
                     for _ in range(15):
                         pscan = await self._zap_get(client, "/JSON/pscan/view/recordsToScan/")
@@ -256,9 +330,9 @@ class ZapRunner(BaseRunner):
                     result.findings.extend(await self._fetch_all_zap_alerts(client, target, scope_guard, max_items=2000))
                     return result
                 except Exception as exc:
-                    await self.emit_log("WARN", f"ZAP daemon error ({exc}); falling back to deep HTTP discovery.")
+                    await self.emit_log("WARN", f"ZAP daemon error ({exc}); falling back to deep HTTP + Playwright discovery.")
             else:
-                await self.emit_log("WARN", "OWASP ZAP daemon unreachable; running deep built-in HTTP discovery & passive checks.")
+                await self.emit_log("WARN", "OWASP ZAP daemon unreachable; running deep HTTP + Playwright browser discovery.")
 
         await self._lightweight_discovery(
             scope_guard=scope_guard,
@@ -271,6 +345,17 @@ class ZapRunner(BaseRunner):
             seed_urls=None,
             enable_active_probes=False,
         )
+        if enable_browser_crawl:
+            b_seeds = self._browser_seed_urls(target, result.endpoints)
+            await self._run_browser_crawl(
+                scope_guard=scope_guard,
+                result=result,
+                seed_urls=b_seeds,
+                auth_headers=None,
+                browser_max_pages=browser_max_pages,
+                max_depth=max_depth,
+                extra_tags=["browser_crawl"],
+            )
         return result
 
     async def run_active_scan(
@@ -283,8 +368,10 @@ class ZapRunner(BaseRunner):
         max_depth: int = 0,
         concurrency: int = 8,
         enable_deep_crawl: bool = True,
+        enable_browser_crawl: bool = True,
+        browser_max_pages: int = 200,
     ) -> RunnerResult:
-        """Phase 2: Post-auth deep re-crawl + OWASP ZAP Active Scan (or lightweight active/auth crawl fallback)."""
+        """Phase 2: Post-auth deep re-crawl (HTTP + Playwright hover/click) + Active Scan."""
         result = RunnerResult(source_tool=self.tool_name)
         target = scope_guard.target_url
         added_rules: list[str] = []
@@ -325,12 +412,23 @@ class ZapRunner(BaseRunner):
                             result.endpoints.extend(auth_res.endpoints)
                             result.findings.extend(auth_res.findings)
                             result.errors.extend(auth_res.errors)
-                            for ep in auth_res.endpoints:
-                                if ep.get("method") == "GET" and ep.get("url"):
-                                    try:
-                                        await self._zap_get(client, "/JSON/core/action/accessUrl/", {"url": ep["url"], "followRedirects": "false"})
-                                    except Exception:
-                                        pass
+                        if enable_browser_crawl:
+                            b_seeds = self._browser_seed_urls(target, result.endpoints, seed_urls)
+                            await self._run_browser_crawl(
+                                scope_guard=scope_guard,
+                                result=result,
+                                seed_urls=b_seeds,
+                                auth_headers=auth_headers,
+                                browser_max_pages=browser_max_pages,
+                                max_depth=max_depth,
+                                extra_tags=["phase2_auth_check", "browser_crawl"],
+                            )
+                        for ep in result.endpoints:
+                            if ep.get("method") == "GET" and ep.get("url"):
+                                try:
+                                    await self._zap_get(client, "/JSON/core/action/accessUrl/", {"url": ep["url"], "followRedirects": "false"})
+                                except Exception:
+                                    pass
                         await self._run_zap_spiders(client, target, enable_ajax_spider=enable_ajax_spider, max_depth=max_depth)
 
                     await self.emit_log("INFO", f"Starting OWASP ZAP Active Scan on {target}...")
@@ -366,7 +464,7 @@ class ZapRunner(BaseRunner):
                             pass
             else:
                 if auth_headers:
-                    await self.emit_log("INFO", "Running authenticated deep crawl & active/passive verification (ZAP daemon offline).")
+                    await self.emit_log("INFO", "Running authenticated deep crawl & Playwright interactive exploration (ZAP daemon offline).")
                     seeds = list(dict.fromkeys([target, *(seed_urls or [])]))
                     await self._lightweight_discovery(
                         scope_guard=scope_guard,
@@ -380,6 +478,25 @@ class ZapRunner(BaseRunner):
                         enable_active_probes=True,
                         extra_tags=["phase2_auth_check"],
                     )
+                    if enable_browser_crawl:
+                        b_seeds = self._browser_seed_urls(target, result.endpoints, seeds)
+                        newly_discovered = await self._run_browser_crawl(
+                            scope_guard=scope_guard,
+                            result=result,
+                            seed_urls=b_seeds,
+                            auth_headers=auth_headers,
+                            browser_max_pages=browser_max_pages,
+                            max_depth=max_depth,
+                            extra_tags=["phase2_auth_check", "browser_crawl"],
+                        )
+                        if newly_discovered:
+                            crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap")
+                            probe_res = RunnerResult(source_tool="zap")
+                            for nu in newly_discovered:
+                                probe_res.endpoints.append({"method": "GET", "url": nu})
+                            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, headers=auth_headers or {}) as probe_client:
+                                await crawler._run_lightweight_active_probes(probe_client, probe_res)
+                            result.findings.extend(probe_res.findings)
                 else:
                     await self.emit_log("INFO", "Running lightweight active reflection & security verification on discovered URLs (ZAP daemon offline).")
                     crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap")

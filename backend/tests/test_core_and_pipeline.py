@@ -409,12 +409,12 @@ def test_live_local_http_target_and_persistent_key_reuse():
             project_id = scan_data["project_id"]
 
             state = ""
-            for _ in range(40):
+            for _ in range(120):
                 r = client.get(f"/api/scans/{scan_id}")
                 state = r.json()["state"]
                 if state == "WAITING_CRUCIAL_KEY":
                     break
-                time.sleep(0.1)
+                time.sleep(0.2)
             assert state == "WAITING_CRUCIAL_KEY"
 
             key_resp = client.post(
@@ -428,12 +428,12 @@ def test_live_local_http_target_and_persistent_key_reuse():
             )
             assert key_resp.status_code == 200
 
-            for _ in range(40):
+            for _ in range(120):
                 r = client.get(f"/api/scans/{scan_id}")
                 state = r.json()["state"]
                 if state == "SHOW_REPORTING":
                     break
-                time.sleep(0.1)
+                time.sleep(0.2)
             assert state == "SHOW_REPORTING"
 
             report = client.get(f"/api/scans/{scan_id}/report").json()
@@ -537,11 +537,11 @@ def test_auto_login_exchange_and_repeater_scope_guard():
             scan_id = start_resp.json()["id"]
 
             state = ""
-            for _ in range(40):
+            for _ in range(120):
                 state = client.get(f"/api/scans/{scan_id}").json()["state"]
                 if state == "WAITING_CRUCIAL_KEY":
                     break
-                time.sleep(0.1)
+                time.sleep(0.2)
             assert state == "WAITING_CRUCIAL_KEY"
 
             res = client.post(
@@ -561,11 +561,11 @@ def test_auto_login_exchange_and_repeater_scope_guard():
             )
             assert res.status_code == 200
 
-            for _ in range(40):
+            for _ in range(120):
                 state = client.get(f"/api/scans/{scan_id}").json()["state"]
                 if state == "SHOW_REPORTING":
                     break
-                time.sleep(0.1)
+                time.sleep(0.2)
             assert state == "SHOW_REPORTING"
 
             logs_text = client.get(f"/api/scans/{scan_id}/logs").text
@@ -858,11 +858,11 @@ def test_deep_recursive_crawl_and_post_auth_url_discovery():
             scan_id = start_resp.json()["id"]
 
             state = ""
-            for _ in range(50):
+            for _ in range(150):
                 state = client.get(f"/api/scans/{scan_id}").json()["state"]
                 if state == "WAITING_CRUCIAL_KEY":
                     break
-                time.sleep(0.1)
+                time.sleep(0.2)
             assert state == "WAITING_CRUCIAL_KEY"
 
             res = client.post(
@@ -875,11 +875,11 @@ def test_deep_recursive_crawl_and_post_auth_url_discovery():
             )
             assert res.status_code == 200
 
-            for _ in range(60):
+            for _ in range(150):
                 state = client.get(f"/api/scans/{scan_id}").json()["state"]
                 if state == "SHOW_REPORTING":
                     break
-                time.sleep(0.1)
+                time.sleep(0.2)
             assert state == "SHOW_REPORTING"
 
             report = client.get(f"/api/scans/{scan_id}/report").json()
@@ -912,6 +912,250 @@ def test_deep_recursive_crawl_and_post_auth_url_discovery():
             assert "Database Error Message Disclosure" in finding_titles
             assert any("Unencoded HTML Reflection" in t for t in finding_titles)
             assert report["summary"]["sqlmap_candidates"] >= 4
+    finally:
+        server.shutdown()
+        server.server_close()
+        if db_file.exists():
+            db_file.unlink()
+
+
+def test_playwright_browser_hover_click_and_ui_login_discovery():
+    """Verify real headless browser hover-revealed links, button-click SPA routes/XHR, and UI login -> post-login buttons."""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse
+
+    class SpaAppHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def _is_authed(self) -> bool:
+            cookie = self.headers.get("Cookie", "")
+            auth = self.headers.get("Authorization", "")
+            return "sid=browser_cookie_555" in cookie or "spa_jwt_browser_555" in auth
+
+        def do_GET(self):  # noqa: N802
+            path = urlparse(self.path).path
+            if path == "/":
+                html_doc = """<!doctype html><html><body>
+                  <nav><button id="menu-hover" aria-haspopup="true">Hover Menu</button><div id="hover-slot"></div></nav>
+                  <button id="btn-reports">Open Reports</button>
+                  <a href="/login">Sign In Page</a>
+                  <script>
+                    document.getElementById('menu-hover').addEventListener('mouseenter', () => {
+                      document.getElementById('hover-slot').innerHTML = '<a href="/hover-secret">Hover Secret</a>';
+                    });
+                    document.getElementById('btn-reports').addEventListener('click', () => {
+                      history.pushState({}, '', '/spa/reports');
+                      fetch('/api/reports?type=public');
+                    });
+                  </script>
+                </body></html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(html_doc.encode("utf-8"))
+            elif path in {"/hover-secret", "/spa/reports"}:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(f"<html><body>Page {path}</body></html>".encode("utf-8"))
+            elif path == "/api/reports":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"reports":[1,2]}')
+            elif path == "/login":
+                login_html = """<!doctype html><html><body>
+                  <form id="login-form">
+                    <input type="text" name="user" />
+                    <input type="password" name="pass" />
+                    <button type="submit">Sign In</button>
+                  </form>
+                  <script>
+                    document.getElementById('login-form').addEventListener('submit', async (e) => {
+                      e.preventDefault();
+                      const u = document.querySelector('input[name="user"]').value;
+                      const p = document.querySelector('input[name="pass"]').value;
+                      const res = await fetch('/auth/browser-session', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({u, p})
+                      });
+                      if (res.ok) {
+                        const data = await res.json();
+                        localStorage.setItem('token', data.token);
+                        window.location.href = '/app/home';
+                      }
+                    });
+                  </script>
+                </body></html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(login_html.encode("utf-8"))
+            elif path == "/app/home":
+                if not self._is_authed():
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                home_html = """<!doctype html><html><body>
+                  <h1>Authenticated Home</h1>
+                  <button id="go-admin">Go Admin</button>
+                  <script>
+                    document.getElementById('go-admin').addEventListener('click', () => {
+                      window.location.href = '/app/admin';
+                    });
+                  </script>
+                </body></html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(home_html.encode("utf-8"))
+            elif path == "/app/admin":
+                if not self._is_authed():
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                admin_html = """<!doctype html><html><body>
+                  <button id="admin-hover">Admin Dropdown</button>
+                  <div id="admin-slot"></div>
+                  <script>
+                    document.getElementById('admin-hover').addEventListener('mouseenter', () => {
+                      document.getElementById('admin-slot').innerHTML = '<a href="/app/admin/users?role=root">Root Users</a>';
+                    });
+                  </script>
+                </body></html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(admin_html.encode("utf-8"))
+            elif path == "/app/admin/users":
+                if not self._is_authed():
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                users_html = """<!doctype html><html><body>
+                  <script>fetch('/api/internal/audit?level=full');</script>
+                  <div>Root Users List</div>
+                </body></html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(users_html.encode("utf-8"))
+            elif path == "/api/internal/audit":
+                if not self._is_authed():
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"audit":"ok"}')
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):  # noqa: N802
+            path = urlparse(self.path).path
+            if path == "/auth/browser-session":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if body.get("u") == "browser_admin" and body.get("p") == "BrowserPass!99":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Set-Cookie", "sid=browser_cookie_555; Path=/")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"token": "spa_jwt_browser_555"}).encode("utf-8"))
+                    return
+                self.send_response(401)
+                self.end_headers()
+            else:
+                self.send_response(405)
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SpaAppHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    db_file = Path("test_aisec.db")
+    if db_file.exists():
+        db_file.unlink()
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with TestClient(app) as client:
+            start_resp = client.post(
+                "/api/scans/start",
+                json={
+                    "project_name": "Playwright SPA Test",
+                    "target_url": base_url,
+                    "allowed_scopes": [f"127.0.0.1:{port}"],
+                    "authorization_confirmed": True,
+                    "default_secret_mode": "EPHEMERAL",
+                    "scan_config": {
+                        "enable_zap": True,
+                        "enable_deep_crawl": True,
+                        "enable_browser_crawl": True,
+                        "enable_sqlmap": True,
+                        "enable_k6": False,
+                    },
+                },
+            )
+            assert start_resp.status_code == 200
+            scan_id = start_resp.json()["id"]
+
+            state = ""
+            for _ in range(120):
+                state = client.get(f"/api/scans/{scan_id}").json()["state"]
+                if state in {"WAITING_CRUCIAL_KEY", "FAILED", "SHOW_REPORTING"}:
+                    break
+                time.sleep(0.25)
+            assert state == "WAITING_CRUCIAL_KEY"
+
+            # Submit username/password pointing at HTML /login SPA page (HTTP POST returns 405 -> Playwright UI login takes over)
+            res = client.post(
+                f"/api/scans/{scan_id}/crucial-key",
+                json={
+                    "mode": "EPHEMERAL",
+                    "skip": False,
+                    "credentials": {
+                        "username": "browser_admin",
+                        "password": "BrowserPass!99",
+                        "login_endpoint": f"{base_url}/login",
+                    },
+                },
+            )
+            assert res.status_code == 200
+
+            for _ in range(240):
+                state = client.get(f"/api/scans/{scan_id}").json()["state"]
+                if state in {"SHOW_REPORTING", "FAILED"}:
+                    break
+                time.sleep(0.25)
+            assert state == "SHOW_REPORTING"
+
+            logs_text = client.get(f"/api/scans/{scan_id}/logs").text
+            assert "Playwright browser UI login succeeded" in logs_text
+            assert "BrowserPass!99" not in logs_text
+            assert "spa_jwt_browser_555" not in logs_text
+            assert "browser_cookie_555" not in logs_text
+
+            report = client.get(f"/api/scans/{scan_id}/report").json()
+            discovered_urls = {ep["url"] for ep in report["endpoints"]}
+            for expected in [
+                f"{base_url}/hover-secret",
+                f"{base_url}/spa/reports",
+                f"{base_url}/api/reports?type=public",
+                f"{base_url}/app/home",
+                f"{base_url}/app/admin",
+                f"{base_url}/app/admin/users?role=root",
+                f"{base_url}/api/internal/audit?level=full",
+            ]:
+                assert expected in discovered_urls, f"Playwright missed {expected} in {discovered_urls}"
+            assert report["summary"]["sqlmap_candidates"] >= 3
     finally:
         server.shutdown()
         server.server_close()

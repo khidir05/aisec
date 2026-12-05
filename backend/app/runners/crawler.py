@@ -404,6 +404,200 @@ def parse_robots_txt(base_url: str, body: str, scope_guard: ScopeGuard) -> list[
     return discovered
 
 
+def run_passive_checks(
+    scope_guard: ScopeGuard,
+    redactor: LogRedactor,
+    source_tool: str,
+    url: str,
+    status_code: int,
+    headers: dict[str, str],
+    raw_set_cookies: list[str],
+    body: str,
+    is_primary_target: bool,
+    header_check_count: list[int],
+    findings: list[dict[str, Any]],
+) -> None:
+    """Run passive security header, cookie, CORS, open redirect, and disclosure checks."""
+    content_type = headers.get("content-type", "").lower()
+    is_html_or_root = is_primary_target or "text/html" in content_type
+
+    if is_html_or_root and header_check_count[0] < 15:
+        header_check_count[0] += 1
+        checks = [
+            ("content-security-policy", "Missing Content-Security-Policy Header", "MEDIUM", "Define a strict Content-Security-Policy header to mitigate XSS and data injection."),
+            ("x-frame-options", "Missing Anti-clickjacking Header (X-Frame-Options)", "LOW", "Set X-Frame-Options: DENY or SAMEORIGIN (or CSP frame-ancestors)."),
+            ("x-content-type-options", "X-Content-Type-Options Header Missing", "LOW", "Set X-Content-Type-Options: nosniff."),
+        ]
+        if url.lower().startswith("https://"):
+            checks.append(
+                ("strict-transport-security", "Missing Strict-Transport-Security (HSTS) Header", "MEDIUM", "Set Strict-Transport-Security: max-age=31536000; includeSubDomains.")
+            )
+        for header_name, title, severity, remediation in checks:
+            if header_name not in headers:
+                findings.append(
+                    {
+                        "source_tool": source_tool,
+                        "category": "Security Misconfiguration",
+                        "severity": severity,
+                        "title": title,
+                        "endpoint": url,
+                        "parameter": header_name,
+                        "description": f"The HTTP response from {url} does not include the '{header_name}' security header.",
+                        "remediation": remediation,
+                        "evidence": {"missing_header": header_name},
+                        "raw_tool_output": f"Passive check: missing {header_name}",
+                    }
+                )
+
+    for cookie_hdr in raw_set_cookies:
+        cookie_name = cookie_hdr.split("=", 1)[0].strip() or "cookie"
+        lower_c = cookie_hdr.lower()
+        if "httponly" not in lower_c:
+            findings.append(
+                {
+                    "source_tool": source_tool,
+                    "category": "Session Management",
+                    "severity": "LOW",
+                    "title": f"Cookie Without HttpOnly Flag ({cookie_name})",
+                    "endpoint": url,
+                    "parameter": cookie_name,
+                    "description": f"Set-Cookie for '{cookie_name}' on {url} is missing the HttpOnly attribute.",
+                    "remediation": "Set the HttpOnly flag on sensitive session cookies so client-side scripts cannot read them.",
+                    "evidence": {"cookie": cookie_name},
+                    "raw_tool_output": "Passive check: missing HttpOnly attribute",
+                }
+            )
+        if url.lower().startswith("https://") and "secure" not in lower_c:
+            findings.append(
+                {
+                    "source_tool": source_tool,
+                    "category": "Session Management",
+                    "severity": "LOW",
+                    "title": f"Cookie Without Secure Flag ({cookie_name})",
+                    "endpoint": url,
+                    "parameter": cookie_name,
+                    "description": f"Set-Cookie for '{cookie_name}' over HTTPS on {url} is missing the Secure attribute.",
+                    "remediation": "Add the Secure attribute to all cookies served over HTTPS.",
+                    "evidence": {"cookie": cookie_name},
+                    "raw_tool_output": "Passive check: missing Secure attribute",
+                }
+            )
+
+    acao = headers.get("access-control-allow-origin", "").strip()
+    acac = headers.get("access-control-allow-credentials", "").strip().lower()
+    if acao == "*" and acac == "true":
+        findings.append(
+            {
+                "source_tool": source_tool,
+                "category": "CORS Misconfiguration",
+                "severity": "HIGH",
+                "title": "Wildcard CORS With Credentials Enabled",
+                "endpoint": url,
+                "parameter": "Access-Control-Allow-Origin",
+                "description": f"{url} sets Access-Control-Allow-Origin: * alongside Access-Control-Allow-Credentials: true.",
+                "remediation": "Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins.",
+                "evidence": {"acao": acao, "acac": acac},
+                "raw_tool_output": f"ACAO={acao}; ACAC={acac}",
+            }
+        )
+
+    if status_code in {301, 302, 303, 307, 308}:
+        location = headers.get("location", "")
+        parsed_loc = urlparse(location)
+        if parsed_loc.netloc and not scope_guard.is_url_in_scope(location):
+            q_params = dict(parse_qsl(urlparse(url).query))
+            if any(k.lower() in REDIRECT_PARAM_NAMES for k in q_params):
+                findings.append(
+                    {
+                        "source_tool": source_tool,
+                        "category": "Open Redirect",
+                        "severity": "MEDIUM",
+                        "title": "Potential Open Redirect via Query Parameter",
+                        "endpoint": url,
+                        "parameter": next((k for k in q_params if k.lower() in REDIRECT_PARAM_NAMES), None),
+                        "description": f"{url} redirects externally to '{location}' based on redirect query parameters.",
+                        "remediation": "Validate redirect destinations against an explicit allowlist of relative paths or trusted domains.",
+                        "evidence": {"location": location},
+                        "raw_tool_output": f"HTTP {status_code} Location: {location}",
+                    }
+                )
+
+    if body:
+        sample = body[:100_000]
+        for pat in SQL_ERROR_PATTERNS:
+            m = pat.search(sample)
+            if m:
+                findings.append(
+                    {
+                        "source_tool": source_tool,
+                        "category": "Information Disclosure",
+                        "severity": "HIGH",
+                        "title": "Database Error Message Disclosure",
+                        "endpoint": url,
+                        "parameter": None,
+                        "description": f"Response from {url} contains database error output that may aid SQL injection.",
+                        "remediation": "Handle database exceptions gracefully and never return raw SQL error details to clients.",
+                        "evidence": {"matched": m.group(0)[:120]},
+                        "raw_tool_output": m.group(0)[:300],
+                    }
+                )
+                break
+
+        for pat in STACK_TRACE_PATTERNS:
+            m = pat.search(sample)
+            if m:
+                findings.append(
+                    {
+                        "source_tool": source_tool,
+                        "category": "Information Disclosure",
+                        "severity": "MEDIUM",
+                        "title": "Application Stack Trace Disclosure",
+                        "endpoint": url,
+                        "parameter": None,
+                        "description": f"Response from {url} exposes an internal stack trace or runtime error.",
+                        "remediation": "Disable debug/verbose error responses in production and log traces server-side only.",
+                        "evidence": {"matched": m.group(0)[:120]},
+                        "raw_tool_output": m.group(0)[:300],
+                    }
+                )
+                break
+
+        for pat in SECRET_LEAK_PATTERNS:
+            m = pat.search(sample)
+            if m:
+                findings.append(
+                    {
+                        "source_tool": source_tool,
+                        "category": "Sensitive Data Exposure",
+                        "severity": "CRITICAL",
+                        "title": "Exposed Private Key or Cloud Credential",
+                        "endpoint": url,
+                        "parameter": None,
+                        "description": f"Response from {url} appears to expose sensitive key material.",
+                        "remediation": "Immediately revoke exposed credentials and remove secrets from web-accessible responses.",
+                        "evidence": {"pattern": pat.pattern[:60]},
+                        "raw_tool_output": redactor.redact_text(m.group(0)[:120]),
+                    }
+                )
+                break
+
+        if "<title>index of /" in sample.lower() or "directory listing for /" in sample.lower():
+            findings.append(
+                {
+                    "source_tool": source_tool,
+                    "category": "Security Misconfiguration",
+                    "severity": "MEDIUM",
+                    "title": "Directory Listing Enabled",
+                    "endpoint": url,
+                    "parameter": None,
+                    "description": f"Directory indexing appears enabled at {url}.",
+                    "remediation": "Disable auto-index / directory listing on web servers.",
+                    "evidence": {"url": url},
+                    "raw_tool_output": "Passive check: directory index detected",
+                }
+            )
+
+
 class DeepCrawler:
     """Concurrent, unbounded-depth (bounded by max_pages) recursive HTTP crawler & passive checker."""
 
@@ -434,188 +628,19 @@ class DeepCrawler:
         header_check_count: list[int],
         findings: list[dict[str, Any]],
     ) -> None:
-        content_type = headers.get("content-type", "").lower()
-        is_html_or_root = is_primary_target or "text/html" in content_type
-
-        if is_html_or_root and header_check_count[0] < 15:
-            header_check_count[0] += 1
-            checks = [
-                ("content-security-policy", "Missing Content-Security-Policy Header", "MEDIUM", "Define a strict Content-Security-Policy header to mitigate XSS and data injection."),
-                ("x-frame-options", "Missing Anti-clickjacking Header (X-Frame-Options)", "LOW", "Set X-Frame-Options: DENY or SAMEORIGIN (or CSP frame-ancestors)."),
-                ("x-content-type-options", "X-Content-Type-Options Header Missing", "LOW", "Set X-Content-Type-Options: nosniff."),
-            ]
-            if url.lower().startswith("https://"):
-                checks.append(
-                    ("strict-transport-security", "Missing Strict-Transport-Security (HSTS) Header", "MEDIUM", "Set Strict-Transport-Security: max-age=31536000; includeSubDomains.")
-                )
-            for header_name, title, severity, remediation in checks:
-                if header_name not in headers:
-                    findings.append(
-                        {
-                            "source_tool": self.source_tool,
-                            "category": "Security Misconfiguration",
-                            "severity": severity,
-                            "title": title,
-                            "endpoint": url,
-                            "parameter": header_name,
-                            "description": f"The HTTP response from {url} does not include the '{header_name}' security header.",
-                            "remediation": remediation,
-                            "evidence": {"missing_header": header_name},
-                            "raw_tool_output": f"Passive check: missing {header_name}",
-                        }
-                    )
-
-        # Cookie security flags
-        for cookie_hdr in raw_set_cookies:
-            cookie_name = cookie_hdr.split("=", 1)[0].strip() or "cookie"
-            lower_c = cookie_hdr.lower()
-            if "httponly" not in lower_c:
-                findings.append(
-                    {
-                        "source_tool": self.source_tool,
-                        "category": "Session Management",
-                        "severity": "LOW",
-                        "title": f"Cookie Without HttpOnly Flag ({cookie_name})",
-                        "endpoint": url,
-                        "parameter": cookie_name,
-                        "description": f"Set-Cookie for '{cookie_name}' on {url} is missing the HttpOnly attribute.",
-                        "remediation": "Set the HttpOnly flag on sensitive session cookies so client-side scripts cannot read them.",
-                        "evidence": {"cookie": cookie_name},
-                        "raw_tool_output": "Passive check: missing HttpOnly attribute",
-                    }
-                )
-            if url.lower().startswith("https://") and "secure" not in lower_c:
-                findings.append(
-                    {
-                        "source_tool": self.source_tool,
-                        "category": "Session Management",
-                        "severity": "LOW",
-                        "title": f"Cookie Without Secure Flag ({cookie_name})",
-                        "endpoint": url,
-                        "parameter": cookie_name,
-                        "description": f"Set-Cookie for '{cookie_name}' over HTTPS on {url} is missing the Secure attribute.",
-                        "remediation": "Add the Secure attribute to all cookies served over HTTPS.",
-                        "evidence": {"cookie": cookie_name},
-                        "raw_tool_output": "Passive check: missing Secure attribute",
-                    }
-                )
-
-        # CORS misconfiguration
-        acao = headers.get("access-control-allow-origin", "").strip()
-        acac = headers.get("access-control-allow-credentials", "").strip().lower()
-        if acao == "*" and acac == "true":
-            findings.append(
-                {
-                    "source_tool": self.source_tool,
-                    "category": "CORS Misconfiguration",
-                    "severity": "HIGH",
-                    "title": "Wildcard CORS With Credentials Enabled",
-                    "endpoint": url,
-                    "parameter": "Access-Control-Allow-Origin",
-                    "description": f"{url} sets Access-Control-Allow-Origin: * alongside Access-Control-Allow-Credentials: true.",
-                    "remediation": "Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins.",
-                    "evidence": {"acao": acao, "acac": acac},
-                    "raw_tool_output": f"ACAO={acao}; ACAC={acac}",
-                }
-            )
-
-        # Open redirect check on 3xx
-        if status_code in {301, 302, 303, 307, 308}:
-            location = headers.get("location", "")
-            parsed_loc = urlparse(location)
-            if parsed_loc.netloc and not self.scope_guard.is_url_in_scope(location):
-                q_params = dict(parse_qsl(urlparse(url).query))
-                if any(k.lower() in REDIRECT_PARAM_NAMES for k in q_params):
-                    findings.append(
-                        {
-                            "source_tool": self.source_tool,
-                            "category": "Open Redirect",
-                            "severity": "MEDIUM",
-                            "title": "Potential Open Redirect via Query Parameter",
-                            "endpoint": url,
-                            "parameter": next((k for k in q_params if k.lower() in REDIRECT_PARAM_NAMES), None),
-                            "description": f"{url} redirects externally to '{location}' based on redirect query parameters.",
-                            "remediation": "Validate redirect destinations against an explicit allowlist of relative paths or trusted domains.",
-                            "evidence": {"location": location},
-                            "raw_tool_output": f"HTTP {status_code} Location: {location}",
-                        }
-                    )
-
-        # Response body error / secret / directory listing disclosure
-        if body:
-            sample = body[:100_000]
-            for pat in SQL_ERROR_PATTERNS:
-                m = pat.search(sample)
-                if m:
-                    findings.append(
-                        {
-                            "source_tool": self.source_tool,
-                            "category": "Information Disclosure",
-                            "severity": "HIGH",
-                            "title": "Database Error Message Disclosure",
-                            "endpoint": url,
-                            "parameter": None,
-                            "description": f"Response from {url} contains database error output that may aid SQL injection.",
-                            "remediation": "Handle database exceptions gracefully and never return raw SQL error details to clients.",
-                            "evidence": {"matched": m.group(0)[:120]},
-                            "raw_tool_output": m.group(0)[:300],
-                        }
-                    )
-                    break
-
-            for pat in STACK_TRACE_PATTERNS:
-                m = pat.search(sample)
-                if m:
-                    findings.append(
-                        {
-                            "source_tool": self.source_tool,
-                            "category": "Information Disclosure",
-                            "severity": "MEDIUM",
-                            "title": "Application Stack Trace Disclosure",
-                            "endpoint": url,
-                            "parameter": None,
-                            "description": f"Response from {url} exposes an internal stack trace or runtime error.",
-                            "remediation": "Disable debug/verbose error responses in production and log traces server-side only.",
-                            "evidence": {"matched": m.group(0)[:120]},
-                            "raw_tool_output": m.group(0)[:300],
-                        }
-                    )
-                    break
-
-            for pat in SECRET_LEAK_PATTERNS:
-                m = pat.search(sample)
-                if m:
-                    findings.append(
-                        {
-                            "source_tool": self.source_tool,
-                            "category": "Sensitive Data Exposure",
-                            "severity": "CRITICAL",
-                            "title": "Exposed Private Key or Cloud Credential",
-                            "endpoint": url,
-                            "parameter": None,
-                            "description": f"Response from {url} appears to expose sensitive key material.",
-                            "remediation": "Immediately revoke exposed credentials and remove secrets from web-accessible responses.",
-                            "evidence": {"pattern": pat.pattern[:60]},
-                            "raw_tool_output": self.redactor.redact_text(m.group(0)[:120]),
-                        }
-                    )
-                    break
-
-            if "<title>index of /" in sample.lower() or "directory listing for /" in sample.lower():
-                findings.append(
-                    {
-                        "source_tool": self.source_tool,
-                        "category": "Security Misconfiguration",
-                        "severity": "MEDIUM",
-                        "title": "Directory Listing Enabled",
-                        "endpoint": url,
-                        "parameter": None,
-                        "description": f"Directory indexing appears enabled at {url}.",
-                        "remediation": "Disable auto-index / directory listing on web servers.",
-                        "evidence": {"url": url},
-                        "raw_tool_output": "Passive check: directory index detected",
-                    }
-                )
+        run_passive_checks(
+            scope_guard=self.scope_guard,
+            redactor=self.redactor,
+            source_tool=self.source_tool,
+            url=url,
+            status_code=status_code,
+            headers=headers,
+            raw_set_cookies=raw_set_cookies,
+            body=body,
+            is_primary_target=is_primary_target,
+            header_check_count=header_check_count,
+            findings=findings,
+        )
 
     async def crawl(
         self,

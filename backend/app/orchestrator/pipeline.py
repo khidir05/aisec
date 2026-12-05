@@ -20,6 +20,7 @@ from app.models.entities import AppSettings, Finding, NetworkEvent, ProjectCrede
 from app.orchestrator.logic_router import EndpointCandidate, LogicRouter
 from app.orchestrator.normalizer import ReportNormalizer
 from app.runners.burp_adapter import BurpAdapter
+from app.runners.browser_crawler import PlaywrightBrowserCrawler
 from app.runners.crawler import canonicalize_url
 from app.runners.k6_runner import K6Runner
 from app.runners.proxy_adapter import ProxyAdapter
@@ -112,6 +113,8 @@ async def run_phase_1(scan_id: str) -> None:
                 max_depth=int(scan_cfg.get("crawl_max_depth", 0)),
                 concurrency=int(scan_cfg.get("crawl_concurrency", 8)),
                 enable_deep_crawl=bool(scan_cfg.get("enable_deep_crawl", True)),
+                enable_browser_crawl=bool(scan_cfg.get("enable_browser_crawl", True)),
+                browser_max_pages=int(scan_cfg.get("browser_max_pages", 200)),
             )
             raw_endpoints.extend(zap_res.endpoints)
             raw_findings.extend(zap_res.findings)
@@ -249,6 +252,7 @@ async def run_phase_2(scan_id: str) -> None:
         pretest_cfg = job.pretest_report_config or {}
 
     creds: dict[str, Any] | None = None
+    ephemeral_wiped = False
     final_phase = ScanState.SHOW_REPORTING.value
     try:
         if secret_mode == "EPHEMERAL":
@@ -264,26 +268,29 @@ async def run_phase_2(scan_id: str) -> None:
 
         scope_guard = ScopeGuard(target_url=target_url, allowed_scopes=allowed_scopes, authorization_confirmed=True)
 
-        # Auto-login exchange if username/password + login_endpoint supplied without explicit token/cookie
+        browser_landed_url: str | None = None
+        # Auto-login exchange via HTTP API or Playwright real-browser UI login when username/password supplied
         if (
             creds
             and creds.get("username")
             and creds.get("password")
-            and creds.get("login_endpoint")
             and creds.get("login_mode", "auto") != "basic"
             and not creds.get("bearer_token")
             and not creds.get("cookie")
         ):
-            ex_res = await exchange_login_credentials(
-                login_url=str(creds["login_endpoint"]),
-                username=str(creds["username"]),
-                password=str(creds["password"]),
-                scope_guard=scope_guard,
-                redactor=redactor,
-                username_field=str(creds.get("username_field", "username")),
-                password_field=str(creds.get("password_field", "password")),
-                login_mode=str(creds.get("login_mode", "auto")),
-            )
+            ex_res: dict[str, Any] = {"ok": False, "error": "No login_endpoint specified"}
+            if creds.get("login_endpoint"):
+                ex_res = await exchange_login_credentials(
+                    login_url=str(creds["login_endpoint"]),
+                    username=str(creds["username"]),
+                    password=str(creds["password"]),
+                    scope_guard=scope_guard,
+                    redactor=redactor,
+                    username_field=str(creds.get("username_field", "username")),
+                    password_field=str(creds.get("password_field", "password")),
+                    login_mode=str(creds.get("login_mode", "auto")),
+                )
+
             if ex_res.get("ok"):
                 creds = dict(creds)
                 if ex_res.get("bearer_token"):
@@ -300,14 +307,45 @@ async def run_phase_2(scan_id: str) -> None:
                     redactor,
                 )
             else:
-                await _append_log(
-                    scan_id,
-                    ScanState.PROCESS_TESTING_CONTINUE.value,
-                    "WARN",
-                    "auth_exchange",
-                    f"Login exchange failed ({ex_res.get('error')}); falling back to Basic auth header.",
-                    redactor,
+                # Fallback / SPA UI login via Playwright headless browser
+                auth_wall_urls = [
+                    str(ep.get("url"))
+                    for ep in (phase1_ctx.get("raw_endpoints") or [])
+                    if "auth_wall" in (ep.get("tags") or []) and ep.get("url")
+                ]
+                browser_login_url = str(creds.get("login_endpoint") or (auth_wall_urls[0] if auth_wall_urls else target_url))
+                bl_res = await PlaywrightBrowserCrawler.perform_browser_login(
+                    login_url=browser_login_url,
+                    username=str(creds["username"]),
+                    password=str(creds["password"]),
+                    scope_guard=scope_guard,
+                    redactor=redactor,
                 )
+                if bl_res.get("ok"):
+                    creds = dict(creds)
+                    if bl_res.get("bearer_token"):
+                        creds["bearer_token"] = bl_res["bearer_token"]
+                    if bl_res.get("cookie"):
+                        creds["cookie"] = bl_res["cookie"]
+                    browser_landed_url = bl_res.get("landed_url")
+                    redactor.register_credentials(creds)
+                    await _append_log(
+                        scan_id,
+                        ScanState.PROCESS_TESTING_CONTINUE.value,
+                        "INFO",
+                        "auth_exchange",
+                        f"Playwright browser UI login succeeded at {browser_login_url} (landed on {browser_landed_url}).",
+                        redactor,
+                    )
+                else:
+                    await _append_log(
+                        scan_id,
+                        ScanState.PROCESS_TESTING_CONTINUE.value,
+                        "WARN",
+                        "auth_exchange",
+                        f"Login exchange failed ({ex_res.get('error')}; browser login: {bl_res.get('error')}); falling back to Basic auth header.",
+                        redactor,
+                    )
 
         auth_headers, cookie_str = _build_auth_materials(creds)
 
@@ -332,6 +370,8 @@ async def run_phase_2(scan_id: str) -> None:
         if scan_cfg.get("enable_zap", True):
             zap = ZapRunner(redactor=redactor, log_sink=log_sink)
             known_urls = [str(ep.get("url")) for ep in all_endpoints if ep.get("url")]
+            if browser_landed_url and scope_guard.is_url_in_scope(browser_landed_url):
+                known_urls.insert(0, browser_landed_url)
             zap_p2 = await zap.run_active_scan(
                 scope_guard=scope_guard,
                 auth_headers=auth_headers,
@@ -341,6 +381,8 @@ async def run_phase_2(scan_id: str) -> None:
                 max_depth=int(scan_cfg.get("crawl_max_depth", 0)),
                 concurrency=int(scan_cfg.get("crawl_concurrency", 8)),
                 enable_deep_crawl=bool(scan_cfg.get("enable_deep_crawl", True)),
+                enable_browser_crawl=bool(scan_cfg.get("enable_browser_crawl", True)),
+                browser_max_pages=int(scan_cfg.get("browser_max_pages", 200)),
             )
             all_findings.extend(zap_p2.findings)
             all_endpoints.extend(zap_p2.endpoints)
@@ -487,6 +529,11 @@ async def run_phase_2(scan_id: str) -> None:
                     )
                 )
 
+            if secret_mode == "EPHEMERAL" and not ephemeral_wiped:
+                await ephemeral_store.wipe(scan_id)
+                creds = None
+                ephemeral_wiped = True
+
             job.unified_report = unified_dict
             job.state = assert_transition(ScanState(job.state), ScanState.SHOW_REPORTING).value
             job.finished_at = datetime.now(timezone.utc)
@@ -519,8 +566,9 @@ async def run_phase_2(scan_id: str) -> None:
     finally:
         # Strict Ephemeral wipe guarantee regardless of outcome
         if secret_mode == "EPHEMERAL":
-            await ephemeral_store.wipe(scan_id)
-            creds = None
+            if not ephemeral_wiped:
+                await ephemeral_store.wipe(scan_id)
+                creds = None
             await _append_log(
                 scan_id,
                 final_phase,
