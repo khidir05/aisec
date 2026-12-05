@@ -20,34 +20,36 @@ function isLocalhostUrl(url: string): boolean {
 }
 
 export function getApiBase(): string {
-  const configured = process.env.NEXT_PUBLIC_API_URL || "http://localhost:17410";
-  if (typeof window !== "undefined" && isLocalhostUrl(configured)) {
-    const port = (() => {
-      try {
-        return new URL(configured).port || "17410";
-      } catch {
-        return "17410";
-      }
-    })();
-    return `${window.location.protocol}//${window.location.hostname}:${port}`;
+  const configured = (process.env.NEXT_PUBLIC_API_URL || "").trim();
+  if (typeof window !== "undefined") {
+    if (!configured || isLocalhostUrl(configured)) {
+      // Same-origin `/api/*` (proxied by Next.js server to backend) works seamlessly
+      // behind HTTPS reverse proxies (e.g. https://aisec.amlabar.my.id) and local HTTP without :17410.
+      return "";
+    }
   }
   return configured;
 }
 
 export function getWsBase(): string {
-  const configured = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:17410";
-  if (typeof window !== "undefined" && isLocalhostUrl(configured)) {
-    const port = (() => {
-      try {
-        return new URL(configured.replace(/^ws/i, "http")).port || "17410";
-      } catch {
-        return "17410";
+  const configured = (process.env.NEXT_PUBLIC_WS_URL || "").trim();
+  if (typeof window !== "undefined") {
+    if (!configured || isLocalhostUrl(configured)) {
+      const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      if (window.location.protocol === "https:") {
+        return `${wsProto}//${window.location.host}`;
       }
-    })();
-    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${wsProto}//${window.location.hostname}:${port}`;
+      const port = (() => {
+        try {
+          return new URL((configured || "ws://localhost:17410").replace(/^ws/i, "http")).port || "17410";
+        } catch {
+          return "17410";
+        }
+      })();
+      return `${wsProto}//${window.location.hostname}:${port}`;
+    }
   }
-  return configured;
+  return configured || "ws://localhost:17410";
 }
 
 export function getAdminToken(): string {

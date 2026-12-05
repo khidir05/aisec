@@ -152,6 +152,7 @@ services:
     image: ${AISEC_REGISTRY:-ghcr.io/amlabar}/aisec-frontend:${AISEC_TAG:-latest}
     container_name: aisec-frontend
     environment:
+      INTERNAL_API_URL: ${INTERNAL_API_URL:-http://backend:17410}
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:17410}
       NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:17410}
     ports:
