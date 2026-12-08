@@ -61,16 +61,26 @@ export default function ScanDetailPage() {
         try {
           const msg = JSON.parse(evt.data);
           if (msg.type === "log") {
-            setLogs((prev) => [
-              ...prev,
-              {
+            setLogs((prev) => {
+              const incoming: ScanLogItem = {
                 level: msg.level,
                 phase: msg.phase,
                 source: msg.source,
                 message: msg.message,
                 timestamp: msg.timestamp,
-              },
-            ]);
+              };
+              const last = prev[prev.length - 1];
+              if (
+                last &&
+                last.source === incoming.source &&
+                last.message === incoming.message &&
+                last.phase === incoming.phase &&
+                last.timestamp === incoming.timestamp
+              ) {
+                return prev;
+              }
+              return [...prev, incoming];
+            });
           } else if (msg.type === "state_change") {
             fetchAll();
           }
@@ -211,7 +221,13 @@ export default function ScanDetailPage() {
         </div>
       )}
 
-      <DevToolsViewer scanId={scan.id} report={report} logs={logs} />
+      <DevToolsViewer
+        scanId={scan.id}
+        scanState={scan.state}
+        isRunning={isRunning}
+        report={report}
+        logs={logs}
+      />
 
       {scan.has_report && (
         <ReportExporter

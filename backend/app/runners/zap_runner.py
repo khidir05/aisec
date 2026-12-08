@@ -559,10 +559,17 @@ class ZapRunner(BaseRunner):
                     )
                     if resp.status_code == 200:
                         data = resp.json()
-                        result.endpoints.extend(self.redactor.redact_obj(data.get("endpoints", [])))
+                        rust_eps = self.redactor.redact_obj(data.get("endpoints", []))
+                        result.endpoints.extend(rust_eps)
                         result.findings.extend(self.redactor.redact_obj(data.get("findings", [])))
                         result.errors.extend([self.redactor.redact_text(e) for e in data.get("errors", [])])
-                        await self.emit_log("INFO", f"Rust runner discovered {len(result.endpoints)} endpoints.")
+                        await self.emit_log("INFO", f"Rust runner discovered {len(rust_eps)} endpoints.")
+                        for ep in rust_eps[:60]:
+                            ep_method = ep.get("method", "GET")
+                            ep_status = ep.get("status_code", 200)
+                            ep_url = ep.get("url", "")
+                            ep_ms = ep.get("latency_ms", 0)
+                            await self.emit_log("INFO", f"[CRAWL] {ep_method} {ep_status} {ep_url} ({ep_ms}ms)")
                         if enable_active_probes and result.endpoints:
                             crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap")
                             async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, headers=auth_headers or {}) as probe_client:

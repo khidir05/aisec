@@ -92,6 +92,8 @@ class K6Runner(BaseRunner):
 
         script_js = build_k6_script(urls, safe_vus, safe_duration, auth_headers=auth_headers)
         await self.emit_log("INFO", f"Running Load & Stress Test (VUs={safe_vus}, duration={safe_duration}s) on {len(urls)} endpoint(s)...")
+        for load_url in urls[:20]:
+            await self.emit_log("INFO", f"[LOAD] GET {load_url} (vus={safe_vus}, duration={safe_duration}s)")
 
         exec_out = await self._execute(
             settings.RUNNER_MODE,

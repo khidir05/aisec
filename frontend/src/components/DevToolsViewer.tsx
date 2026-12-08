@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type {
   FindingItem,
@@ -48,20 +48,42 @@ function formatMs(ms: number): string {
   return `${ms.toFixed(2)}ms`;
 }
 
+const ACCESS_TAG_RE = /^(\[(?:HTTP|PAGE|DOCUMENT|XHR|FETCH|CLICK|HOVER|FORM|SCRIPT|PROBE|LOAD|REDIRECT|CRAWL)\])\s*(.*)$/;
+
+function formatLogTime(ts?: string): string {
+  if (!ts) return "--:--:--";
+  const dt = new Date(ts);
+  if (Number.isNaN(dt.getTime())) return "--:--:--";
+  return dt.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
 interface DevToolsViewerProps {
   scanId: string;
+  scanState?: string;
+  isRunning?: boolean;
   report: UnifiedReport | null;
   logs: ScanLogItem[];
 }
 
-export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
-  const [tab, setTab] = useState<ViewerTab>("issues");
+export function DevToolsViewer({ scanId, scanState, isRunning = false, report, logs }: DevToolsViewerProps) {
+  const userPickedTabRef = useRef(false);
+  const consoleBoxRef = useRef<HTMLDivElement | null>(null);
+  const [tab, setTab] = useState<ViewerTab>(isRunning ? "console" : "issues");
   const [sevFilter, setSevFilter] = useState<string>("ALL");
   const [toolFilter, setToolFilter] = useState<string>("ALL");
   const [selectedFinding, setSelectedFinding] = useState<FindingItem | null>(null);
   const [selectedEndpoint, setSelectedEndpoint] = useState<NetworkEventItem | null>(null);
   const [netSubTab, setNetSubTab] = useState<"inspector" | "repeater" | "decoder" | "comparer">("inspector");
   const [netQuery, setNetQuery] = useState("");
+  const [logQuery, setLogQuery] = useState("");
+  const [logFilter, setLogFilter] = useState<string>("ALL");
+  const [autoScroll, setAutoScroll] = useState<boolean>(true);
+
+  useEffect(() => {
+    if (!userPickedTabRef.current && isRunning) {
+      setTab("console");
+    }
+  }, [isRunning]);
 
   // Repeater state
   const [repMethod, setRepMethod] = useState("GET");
@@ -101,6 +123,44 @@ export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
       return urlMatch || methodMatch || statusMatch || toolMatch || tagsMatch;
     });
   }, [report, netQuery]);
+
+  const consoleStats = useMemo(() => {
+    let accessed = 0;
+    let warnings = 0;
+    let errors = 0;
+    for (const l of logs) {
+      if (ACCESS_TAG_RE.test(l.message)) accessed += 1;
+      if (l.level === "WARN") warnings += 1;
+      if (l.level === "ERROR") errors += 1;
+    }
+    return { total: logs.length, accessed, warnings, errors };
+  }, [logs]);
+
+  const filteredLogs = useMemo(() => {
+    const q = logQuery.trim().toLowerCase();
+    return logs.filter((l) => {
+      if (logFilter === "ACCESS" && !ACCESS_TAG_RE.test(l.message)) return false;
+      if (logFilter === "WARN_ERROR" && l.level !== "WARN" && l.level !== "ERROR") return false;
+      if (
+        logFilter !== "ALL" &&
+        logFilter !== "ACCESS" &&
+        logFilter !== "WARN_ERROR" &&
+        l.source !== logFilter
+      ) {
+        return false;
+      }
+      if (q) {
+        const hay = `${l.phase} ${l.level} ${l.source} ${l.message}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [logs, logFilter, logQuery]);
+
+  useEffect(() => {
+    if (!autoScroll || tab !== "console" || !consoleBoxRef.current) return;
+    consoleBoxRef.current.scrollTop = consoleBoxRef.current.scrollHeight;
+  }, [autoScroll, tab, filteredLogs.length]);
 
   const loadEndpointIntoRepeater = (ep: NetworkEventItem) => {
     setSelectedEndpoint(ep);
@@ -166,21 +226,30 @@ export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
             { id: "issues", label: `Issues (${report?.findings.length ?? 0})` },
             { id: "network", label: `Site Map & Network (${report?.endpoints.length ?? 0})` },
             { id: "performance", label: `Load & Performance (${report?.performance_metrics.length ?? 0})` },
-            { id: "console", label: `Console & Errors (${logs.length})` },
+            { id: "console", label: `Live Console (${logs.length})`, live: isRunning },
           ].map((item) => (
             <button
               key={item.id}
               role="tab"
               aria-selected={tab === item.id}
               type="button"
-              onClick={() => setTab(item.id as ViewerTab)}
-              className={`min-h-[38px] rounded px-3 py-1.5 text-xs font-semibold transition-colors ${
+              onClick={() => {
+                userPickedTabRef.current = true;
+                setTab(item.id as ViewerTab);
+              }}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
                 tab === item.id
                   ? "bg-accent text-white"
                   : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
               }`}
             >
-              {item.label}
+              {item.live && (
+                <span
+                  aria-hidden="true"
+                  className={`h-2 w-2 rounded-full animate-pulse ${tab === item.id ? "bg-white" : "bg-red-600"}`}
+                />
+              )}
+              <span>{item.label}</span>
             </button>
           ))}
         </div>
@@ -683,9 +752,69 @@ export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
         </div>
       )}
 
-      {/* Tab 4: Console & Errors */}
+      {/* Tab 4: Live Console & Access Monitor */}
       {tab === "console" && (
         <div className="p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-3 font-mono">
+              <span className="font-semibold text-slate-800 dark:text-slate-200">
+                {isRunning ? `Streaming Live (${scanState || "ACTIVE"})` : "Scan Activity Log"}
+              </span>
+              <span className="text-slate-600 dark:text-slate-400">Events: {consoleStats.total}</span>
+              <span className="text-emerald-700 dark:text-emerald-400">Accessed: {consoleStats.accessed}</span>
+              <span className="text-amber-700 dark:text-amber-300">Warnings: {consoleStats.warnings}</span>
+              <span className="text-red-700 dark:text-red-400">Errors: {consoleStats.errors}</span>
+            </div>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={autoScroll}
+                onChange={(e) => setAutoScroll(e.target.checked)}
+                className="h-4 w-4 accent-red-700"
+              />
+              Follow live output
+            </label>
+          </div>
+
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-1 items-center gap-2">
+              <input
+                type="search"
+                value={logQuery}
+                onChange={(e) => setLogQuery(e.target.value)}
+                placeholder="Filter accessed URL, HTTP method, status, or module..."
+                aria-label="Filter live console logs"
+                className="min-h-[40px] w-full max-w-md rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:border-slate-700 dark:bg-slate-950"
+              />
+              {(logQuery || logFilter !== "ALL") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLogQuery("");
+                    setLogFilter("ALL");
+                  }}
+                  className="min-h-[40px] rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <select
+              aria-label="Filter console events by type or module"
+              value={logFilter}
+              onChange={(e) => setLogFilter(e.target.value)}
+              className="min-h-[40px] rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 dark:border-slate-700 dark:bg-slate-950"
+            >
+              <option value="ALL">All Console Events ({logs.length})</option>
+              <option value="ACCESS">URLs &amp; Actions Accessed ({consoleStats.accessed})</option>
+              <option value="playwright">Browser Explorer (Playwright)</option>
+              <option value="zap">HTTP / Deep Crawler</option>
+              <option value="sqlmap">SQL Probe</option>
+              <option value="k6">Load Engine</option>
+              <option value="WARN_ERROR">Warnings &amp; Errors ({consoleStats.warnings + consoleStats.errors})</option>
+            </select>
+          </div>
+
           {report?.errors && report.errors.length > 0 && (
             <div className="rounded border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-3">
               <div className="text-xs font-bold text-red-800 dark:text-red-200">Tool Errors</div>
@@ -696,27 +825,59 @@ export function DevToolsViewer({ scanId, report, logs }: DevToolsViewerProps) {
               </ul>
             </div>
           )}
-          <div className="max-h-96 overflow-auto rounded border border-slate-200 dark:border-slate-800 bg-slate-950 p-3 font-mono text-xs text-slate-200">
-            {logs.length === 0 ? (
-              <div className="text-slate-400">No console events logged yet.</div>
+
+          <div
+            ref={consoleBoxRef}
+            className="max-h-[460px] overflow-auto rounded border border-slate-200 dark:border-slate-800 bg-slate-950 p-3 font-mono text-xs text-slate-200"
+          >
+            {filteredLogs.length === 0 ? (
+              <div className="text-slate-400">
+                {logs.length === 0
+                  ? isRunning
+                    ? "Waiting for first crawler and scanner access events..."
+                    : "No console events logged yet."
+                  : "No console events match the active filter."}
+              </div>
             ) : (
-              logs.map((l, idx) => (
-                <div key={idx} className="py-0.5">
-                  <span className="text-slate-500">[{l.phase}]</span>{" "}
-                  <span
-                    className={
-                      l.level === "ERROR"
-                        ? "text-red-400"
-                        : l.level === "WARN"
-                        ? "text-amber-300"
-                        : "text-sky-300"
-                    }
-                  >
-                    {l.level}
-                  </span>{" "}
-                  <span className="text-slate-400">({l.source}):</span> {l.message}
-                </div>
-              ))
+              filteredLogs.map((l, idx) => {
+                const tagMatch = l.message.match(ACCESS_TAG_RE);
+                const accessTag = tagMatch?.[1];
+                const restMessage = tagMatch?.[2] ?? l.message;
+                const tagColor =
+                  accessTag === "[CLICK]" || accessTag === "[HOVER]" || accessTag === "[FORM]" || accessTag === "[REDIRECT]"
+                    ? "text-amber-300"
+                    : accessTag === "[XHR]" || accessTag === "[FETCH]" || accessTag === "[SCRIPT]"
+                    ? "text-cyan-300"
+                    : accessTag === "[PROBE]" || accessTag === "[LOAD]"
+                    ? "text-rose-300"
+                    : "text-emerald-300";
+                return (
+                  <div key={idx} className="border-b border-slate-900/80 py-1 whitespace-pre-wrap break-all last:border-b-0">
+                    <span className="text-slate-500">[{formatLogTime(l.timestamp)}]</span>{" "}
+                    <span className="text-slate-500">[{l.phase}]</span>{" "}
+                    <span
+                      className={
+                        l.level === "ERROR"
+                          ? "font-semibold text-red-400"
+                          : l.level === "WARN"
+                          ? "font-semibold text-amber-300"
+                          : "font-semibold text-sky-300"
+                      }
+                    >
+                      {l.level}
+                    </span>{" "}
+                    <span className="text-slate-400">({l.source})</span>{" "}
+                    {accessTag ? (
+                      <>
+                        <span className={`font-bold ${tagColor}`}>{accessTag}</span>{" "}
+                        <span className="text-slate-100">{restMessage}</span>
+                      </>
+                    ) : (
+                      <span className="text-slate-200">{l.message}</span>
+                    )}
+                  </div>
+                );
+              })
             )}
           </div>
         </div>

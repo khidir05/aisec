@@ -754,12 +754,20 @@ class DeepCrawler:
                     )
 
                     # Follow in-scope redirects into crawl queue
+                    resolved_redirect: str | None = None
                     if resp.status_code in {301, 302, 303, 307, 308}:
                         loc = headers_dict.get("location")
                         if loc:
-                            resolved = canonicalize_url(loc, base_url=url)
-                            if resolved:
-                                enqueue_url(resolved, depth=depth + 1, speculative=False)
+                            resolved_redirect = canonicalize_url(loc, base_url=url)
+                            if resolved_redirect:
+                                enqueue_url(resolved_redirect, depth=depth + 1, speculative=False)
+
+                    ct_short = content_type.split(";")[0].strip() or "unknown"
+                    redirect_note = f" -> {resolved_redirect}" if resolved_redirect else ""
+                    await self._log(
+                        "INFO",
+                        f"[HTTP] depth={depth} GET {resp.status_code} {url} ({latency_ms}ms, {ct_short}){redirect_note}",
+                    )
 
                     # Parse robots.txt directives if fetched
                     if urlparse(url).path.lower().endswith("/robots.txt") and resp.status_code < 400:
@@ -778,6 +786,7 @@ class DeepCrawler:
                             if fkey not in seen_form_keys:
                                 seen_form_keys.add(fkey)
                                 result.endpoints.append(self.redactor.redact_obj(form_ep))
+                                await self._log("INFO", f"[FORM] {form_ep['method']} {form_ep['url']} discovered on {url}")
                 except Exception as exc:
                     if not speculative:
                         result.errors.append(f"Discovery failed on {url}: {exc}")
@@ -790,6 +799,7 @@ class DeepCrawler:
                         return
                     content_type = resp.headers.get("content-type", "application/javascript")
                     extracted = extract_discovered_targets(script_url, resp.text[:400_000], content_type, self.scope_guard)
+                    await self._log("INFO", f"[SCRIPT] GET {resp.status_code} {script_url} (routes={len(extracted['urls'])})")
                     for next_url in extracted["urls"]:
                         enqueue_url(next_url, depth=1, speculative=False)
                     for nested_script in extracted["scripts"]:
@@ -861,6 +871,7 @@ class DeepCrawler:
                 resp = await client.get(test_url)
                 ct = resp.headers.get("content-type", "").lower()
                 if "html" in ct and probe_payload in resp.text:
+                    await self._log("WARN", f"[PROBE] GET {resp.status_code} {test_url} -> reflected param '{param_name}'")
                     result.findings.append(
                         self.redactor.redact_obj(
                             {
@@ -877,6 +888,8 @@ class DeepCrawler:
                             }
                         )
                     )
+                else:
+                    await self._log("INFO", f"[PROBE] GET {resp.status_code} {test_url} (param={param_name})")
             except Exception:
                 pass
 

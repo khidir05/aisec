@@ -578,6 +578,10 @@ class PlaywrightBrowserCrawler:
                                     }
                                 )
                             )
+                            await self._log(
+                                "INFO",
+                                f"[{rtype.upper()}] {req.method.upper()} {resp.status} {canon_ep} ({latency_ms}ms)",
+                            )
 
                             set_cookie_list = [v for k, v in resp_headers.items() if k == "set-cookie"]
                             run_passive_checks(
@@ -597,6 +601,7 @@ class PlaywrightBrowserCrawler:
                         if resp.status in {301, 302, 303, 307, 308} and resp_headers.get("location"):
                             resolved_loc = canonicalize_browser_url(resp_headers["location"], base_url=url)
                             if resolved_loc:
+                                await self._log("INFO", f"[REDIRECT] {resp.status} {canon_ep} -> {resolved_loc}")
                                 enqueue_url(resolved_loc, depth=1)
 
                         if body_text and ("json" in content_type or "html" in content_type):
@@ -675,6 +680,7 @@ class PlaywrightBrowserCrawler:
                                         }
                                     )
                                 )
+                                await self._log("INFO", f"[FORM] {method} {action_u} (fields={len(inputs)})")
 
                 while queue and len(visited) < safe_max_pages:
                     current_url, depth = queue.popleft()
@@ -682,6 +688,7 @@ class PlaywrightBrowserCrawler:
                         continue
                     visited.add(current_url)
 
+                    await self._log("INFO", f"[PAGE] depth={depth} GOTO {current_url}")
                     try:
                         await page.goto(current_url, wait_until="domcontentloaded", timeout=12000)
                         try:
@@ -690,6 +697,7 @@ class PlaywrightBrowserCrawler:
                             pass
                     except Exception as exc:
                         result.errors.append(f"Browser navigation failed on {current_url}: {exc}")
+                        await self._log("WARN", f"[PAGE] navigation failed on {current_url}: {exc}")
                         continue
 
                     await harvest_dom(depth, current_url)
@@ -700,6 +708,7 @@ class PlaywrightBrowserCrawler:
                     except Exception:
                         meta = {"hoverItems": [], "clickItems": []}
 
+                    queued_before_hover = len(queued)
                     for h_id in (meta.get("hoverItems") or [])[:45]:
                         try:
                             loc = page.locator(f'[data-aisec-hover-id="{h_id}"]').first
@@ -710,6 +719,9 @@ class PlaywrightBrowserCrawler:
                         except Exception:
                             pass
                     await harvest_dom(depth, current_url)
+                    added_on_hover = len(queued) - queued_before_hover
+                    if added_on_hover > 0:
+                        await self._log("INFO", f"[HOVER] {current_url} revealed {added_on_hover} new link(s)")
 
                     # Click pass: trigger SPA buttons, tabs, menus, drawers, and route transitions
                     clicked_sigs: set[str] = set()
@@ -755,6 +767,8 @@ class PlaywrightBrowserCrawler:
                         await harvest_dom(depth, after_url)
 
                         if after_url != before_url:
+                            label_txt = " ".join((next_item.get("label") or next_id).split())[:48]
+                            await self._log("INFO", f'[CLICK] "{label_txt}" -> {after_url}')
                             enqueue_url(after_url, depth=depth + 1)
                             try:
                                 await page.goto(current_url, wait_until="domcontentloaded", timeout=8000)
