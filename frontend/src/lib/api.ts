@@ -166,6 +166,7 @@ export const api = {
     default_language?: string;
     default_format?: ReportFormat;
     default_sections?: string[];
+    redact_sensitive_data?: boolean;
   }) => apiFetch<AppSettingsData>("/api/settings", { method: "PUT", body: JSON.stringify(payload) }),
   testAiConnection: (payload: AIConfig) =>
     apiFetch<{ ok: boolean; detail: string }>("/api/settings/test-ai", { method: "POST", body: JSON.stringify(payload) }),

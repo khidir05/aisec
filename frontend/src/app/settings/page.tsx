@@ -11,8 +11,11 @@ export default function SettingsPage() {
   const [aiModel, setAiModel] = useState("llama3.1");
   const [defaultLanguage, setDefaultLanguage] = useState("id");
   const [defaultFormat, setDefaultFormat] = useState<ReportFormat>("markdown");
+  const [redactSensitiveData, setRedactSensitiveData] = useState(true);
   const [adminToken, setAdminTokenInput] = useState("");
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [loadingSettings, setLoadingSettings] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; detail: string } | null>(null);
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [credsByProject, setCredsByProject] = useState<Record<string, ProjectCredentialItem[]>>({});
@@ -20,6 +23,8 @@ export default function SettingsPage() {
   const [proxyMsg, setProxyMsg] = useState<string | null>(null);
 
   const loadData = async () => {
+    setLoadingSettings(true);
+    setLoadError(null);
     try {
       const s = await api.getSettings();
       setAiBaseUrl(s.ai_base_url);
@@ -27,6 +32,7 @@ export default function SettingsPage() {
       setAiModel(s.ai_model);
       setDefaultLanguage(s.default_language);
       setDefaultFormat(s.default_format);
+      setRedactSensitiveData(s.redact_sensitive_data ?? true);
 
       const px = await api.getProxyStatus();
       setProxyStatus({ online: px.online, proxy_port: px.proxy_port });
@@ -40,8 +46,10 @@ export default function SettingsPage() {
         })
       );
       setCredsByProject(map);
-    } catch {
-      // ignore initial error if backend offline
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Failed to load settings from backend.");
+    } finally {
+      setLoadingSettings(false);
     }
   };
 
@@ -61,12 +69,14 @@ export default function SettingsPage() {
         ai_model: aiModel,
         default_language: defaultLanguage,
         default_format: defaultFormat,
+        redact_sensitive_data: redactSensitiveData,
       });
       setHasApiKey(updated.has_api_key);
+      setRedactSensitiveData(updated.redact_sensitive_data ?? true);
       setAiApiKey("");
-      setStatusMsg("Settings saved.");
+      setStatusMsg({ ok: true, text: "Settings saved." });
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Failed to save settings");
+      setStatusMsg({ ok: false, text: err instanceof Error ? err.message : "Failed to save settings" });
     }
   };
 
@@ -93,11 +103,23 @@ export default function SettingsPage() {
   return (
     <div className="space-y-6">
       <div className="border-b border-slate-200 dark:border-slate-800 pb-4">
-        <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">AI Endpoint & Saved Credentials</h1>
+        <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">AI Endpoint &amp; Output Settings</h1>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          Configure an external Cloud AI endpoint or local AI API (Ollama / LM Studio / vLLM) and manage Persistent Crucial Keys.
+          Configure your AI endpoint, sensitive data redaction policy, and Persistent Crucial Keys.
         </p>
       </div>
+
+      {loadingSettings && (
+        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
+          Loading settings...
+        </div>
+      )}
+
+      {loadError && (
+        <div className="rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-xs text-red-800 dark:text-red-200">
+          {loadError}
+        </div>
+      )}
 
       <form
         onSubmit={handleSave}
@@ -171,21 +193,76 @@ export default function SettingsPage() {
           />
         </label>
 
+        <fieldset className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-3">
+          <legend className="px-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+            Sensitive Data Display Policy (Redaction)
+          </legend>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="flex min-h-[44px] cursor-pointer items-start gap-2.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 text-xs">
+              <input
+                type="radio"
+                name="redact_sensitive_data"
+                checked={redactSensitiveData === true}
+                onChange={() => setRedactSensitiveData(true)}
+                className="mt-0.5 h-4 w-4 accent-teal-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+              />
+              <span>
+                <span className="block font-semibold text-slate-900 dark:text-slate-100">
+                  Mask with <span className="font-mono">***REDACTED***</span> (Default)
+                </span>
+                <span className="mt-0.5 block text-slate-600 dark:text-slate-400">
+                  Hide Authorization, Cookie, tokens, and Crucial Keys in logs, traces, findings, exports, and Repeater.
+                </span>
+              </span>
+            </label>
+            <label className="flex min-h-[44px] cursor-pointer items-start gap-2.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 text-xs">
+              <input
+                type="radio"
+                name="redact_sensitive_data"
+                checked={redactSensitiveData === false}
+                onChange={() => setRedactSensitiveData(false)}
+                className="mt-0.5 h-4 w-4 accent-teal-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+              />
+              <span>
+                <span className="block font-semibold text-slate-900 dark:text-slate-100">
+                  Show Raw Unredacted Results
+                </span>
+                <span className="mt-0.5 block text-slate-600 dark:text-slate-400">
+                  Display full headers, cookies, tokens, and raw responses without <span className="font-mono">***REDACTED***</span> masking.
+                </span>
+              </span>
+            </label>
+          </div>
+          {!redactSensitiveData && (
+            <div className="rounded border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+              Unredacted mode is selected: new scans, Repeater responses, and exported reports will show raw tokens and headers. Previously saved scan records keep their original masking.
+            </div>
+          )}
+        </fieldset>
+
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="submit"
-            className="min-h-[40px] rounded bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover"
+            className="min-h-[44px] rounded bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2"
           >
             Save Settings
           </button>
           <button
             type="button"
             onClick={handleTestAi}
-            className="min-h-[40px] rounded border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="min-h-[44px] rounded border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2"
           >
             Test AI Endpoint
           </button>
-          {statusMsg && <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300">{statusMsg}</span>}
+          {statusMsg && (
+            <span
+              className={`text-xs font-medium ${
+                statusMsg.ok ? "text-emerald-700 dark:text-emerald-300" : "text-red-700 dark:text-red-300"
+              }`}
+            >
+              {statusMsg.text}
+            </span>
+          )}
         </div>
 
         {testResult && (

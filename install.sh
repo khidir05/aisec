@@ -3,17 +3,17 @@ set -euo pipefail
 
 # aisec Self-Hosted Installer (Linux / macOS)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/<OWNER>/aisec/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/khidir05/aisec/main/install.sh | bash
 # Options:
 #   AISEC_INSTALL_MODE=image|dockerfile   (default: image)
 #   AISEC_DIR=/opt/aisec                  (default: $HOME/aisec)
-#   AISEC_REPO_URL=https://github.com/<OWNER>/aisec.git
-#   AISEC_RAW_BASE=https://raw.githubusercontent.com/<OWNER>/aisec/main
+#   AISEC_REPO_URL=https://github.com/khidir05/aisec.git
+#   AISEC_RAW_BASE=https://raw.githubusercontent.com/khidir05/aisec/main
 
 AISEC_DIR="${AISEC_DIR:-$HOME/aisec}"
 AISEC_INSTALL_MODE="${AISEC_INSTALL_MODE:-}"
-AISEC_REPO_URL="${AISEC_REPO_URL:-https://github.com/amlabar/aisec.git}"
-AISEC_RAW_BASE="${AISEC_RAW_BASE:-https://raw.githubusercontent.com/amlabar/aisec/main}"
+AISEC_REPO_URL="${AISEC_REPO_URL:-https://github.com/khidir05/aisec.git}"
+AISEC_RAW_BASE="${AISEC_RAW_BASE:-https://raw.githubusercontent.com/khidir05/aisec/main}"
 
 echo "========================================"
 echo "  aisec Self-Hosted Installer"
@@ -96,6 +96,7 @@ AI_DEFAULT_MODEL=llama3.1
 AISEC_WEB_PORT=17400
 AISEC_API_PORT=17410
 AISEC_PROXY_PORT=17488
+INTERNAL_API_URL=http://backend:17410
 NEXT_PUBLIC_API_URL=http://localhost:17410
 NEXT_PUBLIC_WS_URL=ws://localhost:17410
 CORS_ORIGINS=http://localhost:17400,http://127.0.0.1:17400
@@ -113,7 +114,14 @@ if [ "$AISEC_INSTALL_MODE" = "dockerfile" ]; then
     exit 1
   fi
   if [ ! -d "$AISEC_DIR/.git" ]; then
-    git clone --depth 1 "$AISEC_REPO_URL" "$AISEC_DIR"
+    if [ -n "$(ls -A "$AISEC_DIR" 2>/dev/null)" ]; then
+      git -C "$AISEC_DIR" init -b main
+      git -C "$AISEC_DIR" remote add origin "$AISEC_REPO_URL"
+      git -C "$AISEC_DIR" fetch --depth 1 origin main
+      git -C "$AISEC_DIR" checkout -f -B main origin/main
+    else
+      git clone --depth 1 "$AISEC_REPO_URL" "$AISEC_DIR"
+    fi
   else
     git -C "$AISEC_DIR" pull --ff-only
   fi

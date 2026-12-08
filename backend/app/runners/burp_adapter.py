@@ -174,6 +174,7 @@ class BurpAdapter(BaseRunner):
                             "har_content": har_content,
                             "xml_content": xml_content,
                             "secrets": [],
+                            "redact": self.redactor.enabled,
                         },
                         headers={"X-Runner-Token": settings.AISEC_RUNNER_TOKEN},
                     )

@@ -62,6 +62,7 @@ class SqlmapRunner(BaseRunner):
                 "risk": safe_risk,
                 "level": safe_level,
                 "timeout_seconds": 90,
+                "redact": self.redactor.enabled,
             }
 
             exec_out = await self._execute(settings.RUNNER_MODE, settings.RUNNER_SERVICE_URL, settings.AISEC_RUNNER_TOKEN, payload)

@@ -179,4 +179,5 @@ export interface AppSettingsData {
   default_language: string;
   default_format: ReportFormat;
   default_sections: string[];
+  redact_sensitive_data: boolean;
 }

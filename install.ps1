@@ -3,8 +3,8 @@ param(
     [ValidateSet("image", "dockerfile")]
     [string]$Mode = "image",
     [string]$InstallDir = "$HOME\aisec",
-    [string]$RepoUrl = "https://github.com/amlabar/aisec.git",
-    [string]$RawBase = "https://raw.githubusercontent.com/amlabar/aisec/main"
+    [string]$RepoUrl = "https://github.com/khidir05/aisec.git",
+    [string]$RawBase = "https://raw.githubusercontent.com/khidir05/aisec/main"
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,6 +53,7 @@ AI_DEFAULT_MODEL=llama3.1
 AISEC_WEB_PORT=17400
 AISEC_API_PORT=17410
 AISEC_PROXY_PORT=17488
+INTERNAL_API_URL=http://backend:17410
 NEXT_PUBLIC_API_URL=http://localhost:17410
 NEXT_PUBLIC_WS_URL=ws://localhost:17410
 CORS_ORIGINS=http://localhost:17400,http://127.0.0.1:17400

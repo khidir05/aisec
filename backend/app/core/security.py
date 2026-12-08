@@ -137,7 +137,8 @@ class LogRedactor:
         re.compile(r'(?i)("?(?:password|passwd|secret|token|api_key|apikey|access_token)"?\s*[:=]\s*"?)([^"\s,&\r\n}]+)'),
     ]
 
-    def __init__(self, secrets: list[str] | None = None) -> None:
+    def __init__(self, secrets: list[str] | None = None, enabled: bool = True) -> None:
+        self.enabled = enabled
         self._secrets: list[str] = []
         if secrets:
             self.register_many(secrets)
@@ -179,7 +180,7 @@ class LogRedactor:
                         self.register(sub_val)
 
     def redact_text(self, text: str) -> str:
-        if not text:
+        if not self.enabled or not text:
             return text
         masked = text
         for secret in self._secrets:
@@ -193,6 +194,8 @@ class LogRedactor:
         return masked
 
     def redact_obj(self, data: Any) -> Any:
+        if not self.enabled:
+            return data
         if isinstance(data, str):
             return self.redact_text(data)
         if isinstance(data, list):

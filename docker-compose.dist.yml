@@ -53,7 +53,7 @@ services:
       - aisec-net
 
   runners:
-    image: ${AISEC_REGISTRY:-ghcr.io/amlabar}/aisec-runners:${AISEC_TAG:-latest}
+    image: ${AISEC_REGISTRY:-ghcr.io/khidir05}/aisec-runners:${AISEC_TAG:-latest}
     container_name: aisec-runners
     environment:
       AISEC_RUNNER_TOKEN: ${AISEC_RUNNER_TOKEN:-aisec_internal_runner_token_change_me}
@@ -72,7 +72,7 @@ services:
       - aisec-net
 
   proxy:
-    image: ${AISEC_REGISTRY:-ghcr.io/amlabar}/aisec-proxy:${AISEC_TAG:-latest}
+    image: ${AISEC_REGISTRY:-ghcr.io/khidir05}/aisec-proxy:${AISEC_TAG:-latest}
     container_name: aisec-proxy
     environment:
       AISEC_RUNNER_TOKEN: ${AISEC_RUNNER_TOKEN:-aisec_internal_runner_token_change_me}
@@ -89,7 +89,7 @@ services:
       - aisec-net
 
   backend:
-    image: ${AISEC_REGISTRY:-ghcr.io/amlabar}/aisec-backend:${AISEC_TAG:-latest}
+    image: ${AISEC_REGISTRY:-ghcr.io/khidir05}/aisec-backend:${AISEC_TAG:-latest}
     container_name: aisec-backend
     env_file:
       - path: .env
@@ -120,7 +120,7 @@ services:
       - aisec-net
 
   worker:
-    image: ${AISEC_REGISTRY:-ghcr.io/amlabar}/aisec-backend:${AISEC_TAG:-latest}
+    image: ${AISEC_REGISTRY:-ghcr.io/khidir05}/aisec-backend:${AISEC_TAG:-latest}
     container_name: aisec-worker
     command: taskiq worker app.worker:broker --workers 2
     env_file:
@@ -149,7 +149,7 @@ services:
       - aisec-net
 
   frontend:
-    image: ${AISEC_REGISTRY:-ghcr.io/amlabar}/aisec-frontend:${AISEC_TAG:-latest}
+    image: ${AISEC_REGISTRY:-ghcr.io/khidir05}/aisec-frontend:${AISEC_TAG:-latest}
     container_name: aisec-frontend
     environment:
       INTERNAL_API_URL: ${INTERNAL_API_URL:-http://backend:17410}

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.state_machine import ScanState
@@ -154,6 +154,7 @@ class AppSettings(Base):
     ai_model: Mapped[str] = mapped_column(String(120), default="llama3.1")
     default_language: Mapped[str] = mapped_column(String(16), default="id")
     default_format: Mapped[str] = mapped_column(String(16), default="markdown")
+    redact_sensitive_data: Mapped[bool] = mapped_column(Boolean, default=True)
     default_sections: Mapped[list[str]] = mapped_column(
         JSON,
         default=lambda: [

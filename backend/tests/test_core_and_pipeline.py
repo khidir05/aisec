@@ -1161,3 +1161,131 @@ def test_playwright_browser_hover_click_and_ui_login_discovery():
         server.server_close()
         if db_file.exists():
             db_file.unlink()
+
+
+def test_settings_redaction_toggle_affects_scan_and_repeater():
+    """Verify redact_sensitive_data setting toggles ***REDACTED*** masking in scans and Repeater."""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class SecretEchoHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            auth = self.headers.get("Authorization", "")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", "session=raw_cookie_secret_42; HttpOnly")
+            self.end_headers()
+            self.wfile.write(json.dumps({"echo_auth": auth, "token": "raw_body_token_42"}).encode("utf-8"))
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SecretEchoHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    db_file = Path("test_aisec.db")
+    if db_file.exists():
+        db_file.unlink()
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with TestClient(app) as client:
+            # Default setting must redact sensitive data
+            s_get = client.get("/api/settings")
+            assert s_get.status_code == 200
+            assert s_get.json()["redact_sensitive_data"] is True
+
+            rep_redacted = client.post(
+                "/api/tools/repeater",
+                json={
+                    "method": "GET",
+                    "url": base_url,
+                    "headers": {"Authorization": "Bearer visible_test_tok_99"},
+                    "body": "",
+                },
+            )
+            assert rep_redacted.status_code == 200
+            assert "visible_test_tok_99" not in rep_redacted.json()["body"]
+            assert REDACTED_MARKER in rep_redacted.json()["body"]
+
+            # Disable redaction in settings
+            s_put = client.put("/api/settings", json={"redact_sensitive_data": False})
+            assert s_put.status_code == 200
+            assert s_put.json()["redact_sensitive_data"] is False
+
+            rep_raw = client.post(
+                "/api/tools/repeater",
+                json={
+                    "method": "GET",
+                    "url": base_url,
+                    "headers": {"Authorization": "Bearer visible_test_tok_99"},
+                    "body": "",
+                },
+            )
+            assert rep_raw.status_code == 200
+            assert "visible_test_tok_99" in rep_raw.json()["body"]
+            assert "raw_cookie_secret_42" in json.dumps(rep_raw.json()["headers"])
+
+            # Verify scan pipeline respects redact_sensitive_data=False
+            har_payload = json.dumps(
+                {
+                    "log": {
+                        "entries": [
+                            {
+                                "time": 5,
+                                "request": {
+                                    "method": "GET",
+                                    "url": f"{base_url}/api/profile",
+                                    "headers": [{"name": "Authorization", "value": "Bearer har_secret_tok_55"}],
+                                },
+                                "response": {
+                                    "status": 200,
+                                    "headers": [{"name": "Content-Type", "value": "application/json"}],
+                                    "content": {"text": '{"token":"har_secret_tok_55"}'},
+                                },
+                            }
+                        ]
+                    }
+                }
+            )
+            start_resp = client.post(
+                "/api/scans/start",
+                json={
+                    "project_name": "Unredacted Scan Test",
+                    "target_url": base_url,
+                    "allowed_scopes": [f"127.0.0.1:{port}"],
+                    "authorization_confirmed": True,
+                    "scan_config": {
+                        "enable_zap": False,
+                        "enable_sqlmap": False,
+                        "enable_k6": False,
+                        "burp_import_har": har_payload,
+                    },
+                },
+            )
+            assert start_resp.status_code == 200
+            scan_id = start_resp.json()["id"]
+
+            state = ""
+            for _ in range(50):
+                state = client.get(f"/api/scans/{scan_id}").json()["state"]
+                if state == "SHOW_REPORTING":
+                    break
+                time.sleep(0.1)
+            assert state == "SHOW_REPORTING"
+
+            report = client.get(f"/api/scans/{scan_id}/report").json()
+            assert "har_secret_tok_55" in json.dumps(report["endpoints"])
+
+            # Restore default redaction setting
+            s_restore = client.put("/api/settings", json={"redact_sensitive_data": True})
+            assert s_restore.status_code == 200
+            assert s_restore.json()["redact_sensitive_data"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        if db_file.exists():
+            db_file.unlink()

@@ -30,6 +30,20 @@ pub struct DiscoverRequest {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub seed_urls: Vec<String>,
+    #[serde(default = "default_true")]
+    pub redact: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn maybe_redact(input: &str, secrets: &[String], redact: bool) -> String {
+    if redact {
+        redact_text(input, secrets)
+    } else {
+        input.to_string()
+    }
 }
 
 fn default_max_pages() -> usize {
@@ -55,6 +69,8 @@ pub struct ParseTrafficRequest {
     pub xml_content: Option<String>,
     #[serde(default)]
     pub secrets: Vec<String>,
+    #[serde(default = "default_true")]
+    pub redact: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -463,6 +479,7 @@ pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
     let max_pages = req.max_pages.clamp(1, 5000);
     let max_depth = req.max_depth; // 0 = unlimited
     let concurrency = req.concurrency.clamp(1, 20);
+    let redact_enabled = req.redact;
     let secrets: Vec<String> = req.headers.values().cloned().collect();
 
     let mut queue: VecDeque<(String, usize, bool)> = VecDeque::new();
@@ -606,7 +623,7 @@ pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
                             if lower_k == "set-cookie" {
                                 set_cookies.push(val_str.to_string());
                             }
-                            resp_headers.insert(lower_k, redact_text(val_str, &secrets));
+                            resp_headers.insert(lower_k, maybe_redact(val_str, &secrets, redact_enabled));
                         }
                     }
                     let content_type = resp_headers.get("content-type").cloned().unwrap_or_default();
@@ -623,6 +640,7 @@ pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
                         is_primary,
                         &mut header_check_count,
                         &secrets,
+                        redact_enabled,
                         &mut findings,
                     );
 
@@ -703,7 +721,7 @@ pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
                         "request_headers": {},
                         "request_body": "",
                         "response_headers": resp_headers,
-                        "response_snippet": redact_text(&snippet, &secrets),
+                        "response_snippet": maybe_redact(&snippet, &secrets, redact_enabled),
                         "tags": ["rust_discovery", format!("depth_{depth}")],
                     }));
                 }
@@ -784,6 +802,7 @@ fn run_passive_checks(
     is_primary: bool,
     header_check_count: &mut usize,
     secrets: &[String],
+    redact_enabled: bool,
     findings: &mut Vec<Value>,
 ) {
     let ct = headers.get("content-type").map(|s| s.to_lowercase()).unwrap_or_default();
@@ -877,7 +896,7 @@ fn run_passive_checks(
                 "description": format!("Response from {url} appears to expose sensitive credential material."),
                 "remediation": "Revoke exposed secrets and remove them from web responses.",
                 "evidence": {},
-                "raw_tool_output": redact_text(&matched_short, secrets),
+                "raw_tool_output": maybe_redact(&matched_short, secrets, redact_enabled),
             }));
         }
         let sample_lower = sample.to_lowercase();
@@ -971,10 +990,10 @@ pub fn parse_traffic(req: ParseTrafficRequest) -> ParseTrafficResponse {
                                     h.get("value").and_then(|x| x.as_str()),
                                 ) {
                                     let lower = n.to_lowercase();
-                                    let masked = if matches!(lower.as_str(), "authorization" | "cookie" | "x-api-key") {
+                                    let masked = if req.redact && matches!(lower.as_str(), "authorization" | "cookie" | "x-api-key") {
                                         REDACTED_MARKER.to_string()
                                     } else {
-                                        redact_text(val, &req.secrets)
+                                        maybe_redact(val, &req.secrets, req.redact)
                                     };
                                     req_headers.insert(n.to_string(), Value::String(masked));
                                 }
@@ -997,9 +1016,9 @@ pub fn parse_traffic(req: ParseTrafficRequest) -> ParseTrafficResponse {
                             "status_code": status,
                             "latency_ms": time_ms,
                             "request_headers": req_headers,
-                            "request_body": redact_text(&req_body.chars().take(800).collect::<String>(), &req.secrets),
+                            "request_body": maybe_redact(&req_body.chars().take(800).collect::<String>(), &req.secrets, req.redact),
                             "response_headers": {},
-                            "response_snippet": redact_text(&resp_text.chars().take(800).collect::<String>(), &req.secrets),
+                            "response_snippet": maybe_redact(&resp_text.chars().take(800).collect::<String>(), &req.secrets, req.redact),
                             "tags": ["burp_import", "rust_parsed"],
                         }));
                     }
@@ -1010,7 +1029,7 @@ pub fn parse_traffic(req: ParseTrafficRequest) -> ParseTrafficResponse {
     }
 
     if let Some(xml) = &req.xml_content {
-        parse_burp_xml(xml, &req.allowed_scopes, &req.secrets, &mut endpoints, &mut findings, &mut errors);
+        parse_burp_xml(xml, &req.allowed_scopes, &req.secrets, req.redact, &mut endpoints, &mut findings, &mut errors);
     }
 
     ParseTrafficResponse {
@@ -1024,6 +1043,7 @@ fn parse_burp_xml(
     xml: &str,
     scopes: &[String],
     secrets: &[String],
+    redact_enabled: bool,
     endpoints: &mut Vec<Value>,
     findings: &mut Vec<Value>,
     errors: &mut Vec<String>,
@@ -1086,9 +1106,9 @@ fn parse_burp_xml(
                             "status_code": status,
                             "latency_ms": 0,
                             "request_headers": {},
-                            "request_body": redact_text(&req_raw.chars().take(1000).collect::<String>(), secrets),
+                            "request_body": maybe_redact(&req_raw.chars().take(1000).collect::<String>(), secrets, redact_enabled),
                             "response_headers": {},
-                            "response_snippet": redact_text(&resp_raw.chars().take(800).collect::<String>(), secrets),
+                            "response_snippet": maybe_redact(&resp_raw.chars().take(800).collect::<String>(), secrets, redact_enabled),
                             "tags": ["burp_import", "rust_parsed"],
                         }));
                     }
@@ -1122,10 +1142,10 @@ fn parse_burp_xml(
                             "title": name_str,
                             "endpoint": full_url,
                             "parameter": fields.get("location").filter(|s| !s.is_empty()),
-                            "description": redact_text(&fields.get("issueBackground").cloned().unwrap_or_else(|| detail.clone()).chars().take(1500).collect::<String>(), secrets),
-                            "remediation": redact_text(&fields.get("remediationBackground").cloned().unwrap_or_default().chars().take(1000).collect::<String>(), secrets),
+                            "description": maybe_redact(&fields.get("issueBackground").cloned().unwrap_or_else(|| detail.clone()).chars().take(1500).collect::<String>(), secrets, redact_enabled),
+                            "remediation": maybe_redact(&fields.get("remediationBackground").cloned().unwrap_or_default().chars().take(1000).collect::<String>(), secrets, redact_enabled),
                             "evidence": { "confidence": fields.get("confidence").cloned().unwrap_or_default() },
-                            "raw_tool_output": redact_text(&detail.chars().take(2000).collect::<String>(), secrets),
+                            "raw_tool_output": maybe_redact(&detail.chars().take(2000).collect::<String>(), secrets, redact_enabled),
                         }));
                     }
                 }

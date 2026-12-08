@@ -16,7 +16,7 @@ docker compose -f docker-compose.dist.yml up -d
 
 ### Option 2: Build Directly from `Dockerfile`
 ```bash
-AISEC_INSTALL_MODE=dockerfile curl -fsSL https://raw.githubusercontent.com/<OWNER>/aisec/main/install.sh | bash
+AISEC_INSTALL_MODE=dockerfile curl -fsSL https://raw.githubusercontent.com/khidir05/aisec/main/install.sh | bash
 ```
 Or from a local clone:
 ```bash
@@ -36,4 +36,4 @@ docker compose up --build -d
 | Live Traffic Proxy | `17488` | `AISEC_PROXY_PORT` |
 
 ## Publishing Pre-Built Images (For Maintainers)
-Push to `main` or tag `v*` on GitHub to trigger `.github/workflows/publish-images.yml`, which publishes `aisec-backend`, `aisec-frontend`, `aisec-runners`, and `aisec-proxy` to `ghcr.io/<OWNER>/...`.
+Push to `main` or tag `v*` on GitHub to trigger `.github/workflows/publish-images.yml`, which publishes `aisec-backend`, `aisec-frontend`, `aisec-runners`, and `aisec-proxy` to `ghcr.io/khidir05/...`.

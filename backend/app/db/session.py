@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 
+from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -41,6 +42,17 @@ async def init_db() -> None:
 
     async with get_engine().begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+        def _ensure_columns(sync_conn) -> None:
+            inspector = inspect(sync_conn)
+            if "app_settings" in inspector.get_table_names():
+                cols = {c["name"] for c in inspector.get_columns("app_settings")}
+                if "redact_sensitive_data" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE app_settings ADD COLUMN redact_sensitive_data BOOLEAN NOT NULL DEFAULT TRUE")
+                    )
+
+        await conn.run_sync(_ensure_columns)
 
 
 async def dispose_db() -> None:

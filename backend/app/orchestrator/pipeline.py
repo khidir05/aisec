@@ -77,6 +77,10 @@ async def run_phase_1(scan_id: str) -> None:
     redactor = LogRedactor()
 
     async with factory() as db:
+        app_cfg = await db.get(AppSettings, 1)
+        if app_cfg and app_cfg.redact_sensitive_data is not None:
+            redactor.enabled = bool(app_cfg.redact_sensitive_data)
+
         job = await db.get(ScanJob, scan_id)
         if not job:
             return
@@ -240,6 +244,10 @@ async def run_phase_2(scan_id: str) -> None:
     secret_mode = "NONE"
 
     async with factory() as db:
+        app_cfg = await db.get(AppSettings, 1)
+        if app_cfg and app_cfg.redact_sensitive_data is not None:
+            redactor.enabled = bool(app_cfg.redact_sensitive_data)
+
         job = await db.get(ScanJob, scan_id)
         if not job or job.state == ScanState.CANCELLED.value:
             return
@@ -584,6 +592,10 @@ async def export_scan_document(scan_id: str, override_config: dict[str, Any] | N
     redactor = LogRedactor()
 
     async with factory() as db:
+        app_cfg = await db.get(AppSettings, 1)
+        if app_cfg and app_cfg.redact_sensitive_data is not None:
+            redactor.enabled = bool(app_cfg.redact_sensitive_data)
+
         job = await db.get(ScanJob, scan_id)
         if not job or not job.unified_report:
             raise ValueError("Scan report is not available for export yet.")
@@ -596,7 +608,6 @@ async def export_scan_document(scan_id: str, override_config: dict[str, Any] | N
 
         pretest = PretestReportConfigSchema(**merged_cfg)
         if not pretest.ai.api_key:
-            app_cfg = await db.get(AppSettings, 1)
             if app_cfg and app_cfg.ai_api_key_encrypted:
                 decrypted = SecretVault().decrypt_dict(app_cfg.ai_api_key_encrypted)
                 pretest.ai.api_key = decrypted.get("api_key", "")

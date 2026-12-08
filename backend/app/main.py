@@ -451,7 +451,9 @@ async def repeater_replay(req: ReplayRequestPayload, db: AsyncSession = Depends(
         if not guard.is_url_in_scope(clean_url):
             raise HTTPException(status_code=403, detail="Repeater URL is outside the scan's authorized scope.")
 
-    redactor = LogRedactor()
+    app_cfg = await db.get(AppSettings, 1)
+    redact_enabled = bool(app_cfg.redact_sensitive_data) if app_cfg and app_cfg.redact_sensitive_data is not None else True
+    redactor = LogRedactor(enabled=redact_enabled)
     for hk, hv in req.headers.items():
         if hk.lower() in {"authorization", "cookie", "x-api-key"}:
             redactor.register(hv)
@@ -499,6 +501,7 @@ async def get_app_settings(db: AsyncSession = Depends(get_db)) -> dict[str, Any]
         "default_language": row.default_language,
         "default_format": row.default_format,
         "default_sections": row.default_sections,
+        "redact_sensitive_data": bool(row.redact_sensitive_data if row.redact_sensitive_data is not None else True),
     }
 
 
@@ -521,6 +524,8 @@ async def update_app_settings(req: AppSettingsUpdate, db: AsyncSession = Depends
         row.default_format = req.default_format.value
     if req.default_sections is not None:
         row.default_sections = req.default_sections
+    if req.redact_sensitive_data is not None:
+        row.redact_sensitive_data = req.redact_sensitive_data
 
     await db.commit()
     await db.refresh(row)
@@ -531,6 +536,7 @@ async def update_app_settings(req: AppSettingsUpdate, db: AsyncSession = Depends
         "default_language": row.default_language,
         "default_format": row.default_format,
         "default_sections": row.default_sections,
+        "redact_sensitive_data": bool(row.redact_sensitive_data if row.redact_sensitive_data is not None else True),
     }
 
 

@@ -205,3 +205,4 @@ class AppSettingsUpdate(BaseModel):
     default_language: str | None = None
     default_format: ReportFormat | None = None
     default_sections: list[str] | None = None
+    redact_sensitive_data: bool | None = None

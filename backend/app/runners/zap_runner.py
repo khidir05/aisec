@@ -553,6 +553,7 @@ class ZapRunner(BaseRunner):
                             "concurrency": concurrency,
                             "headers": auth_headers or {},
                             "seed_urls": seed_urls or [],
+                            "redact": self.redactor.enabled,
                         },
                         headers={"X-Runner-Token": settings.AISEC_RUNNER_TOKEN},
                     )

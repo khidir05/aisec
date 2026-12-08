@@ -33,6 +33,8 @@ struct K6RunRequest {
     script_js: String,
     #[serde(default = "default_timeout")]
     timeout_seconds: u64,
+    #[serde(default = "default_true")]
+    redact: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,6 +52,8 @@ struct SqlmapRunRequest {
     level: u8,
     #[serde(default = "default_timeout")]
     timeout_seconds: u64,
+    #[serde(default = "default_true")]
+    redact: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +73,9 @@ fn default_method() -> String {
 }
 fn default_one() -> u8 {
     1
+}
+fn default_true() -> bool {
+    true
 }
 
 fn verify_token(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
@@ -223,8 +230,16 @@ async fn run_sqlmap(
         Ok(Ok(out)) => {
             let stdout_raw = String::from_utf8_lossy(&out.stdout);
             let stderr_raw = String::from_utf8_lossy(&out.stderr);
-            let safe_stdout = redact_text(&stdout_raw, &secrets);
-            let safe_stderr = redact_text(&stderr_raw, &secrets);
+            let safe_stdout = if req.redact {
+                redact_text(&stdout_raw, &secrets)
+            } else {
+                stdout_raw.to_string()
+            };
+            let safe_stderr = if req.redact {
+                redact_text(&stderr_raw, &secrets)
+            } else {
+                stderr_raw.to_string()
+            };
             ExecResponse {
                 exit_code: out.status.code().unwrap_or(-1),
                 stdout: safe_stdout.chars().rev().take(20000).collect::<String>().chars().rev().collect(),
