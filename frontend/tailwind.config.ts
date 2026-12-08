@@ -7,9 +7,9 @@ const config: Config = {
     extend: {
       colors: {
         accent: {
-          DEFAULT: "#0F766E",
-          hover: "#115E59",
-          subtle: "#CCFBF1",
+          DEFAULT: "#B91C1C",
+          hover: "#991B1B",
+          subtle: "#FEE2E2",
         },
       },
     },

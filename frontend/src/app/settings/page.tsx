@@ -204,7 +204,7 @@ export default function SettingsPage() {
                 name="redact_sensitive_data"
                 checked={redactSensitiveData === true}
                 onChange={() => setRedactSensitiveData(true)}
-                className="mt-0.5 h-4 w-4 accent-teal-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+                className="mt-0.5 h-4 w-4 accent-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
               />
               <span>
                 <span className="block font-semibold text-slate-900 dark:text-slate-100">
@@ -221,7 +221,7 @@ export default function SettingsPage() {
                 name="redact_sensitive_data"
                 checked={redactSensitiveData === false}
                 onChange={() => setRedactSensitiveData(false)}
-                className="mt-0.5 h-4 w-4 accent-teal-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+                className="mt-0.5 h-4 w-4 accent-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
               />
               <span>
                 <span className="block font-semibold text-slate-900 dark:text-slate-100">
@@ -243,14 +243,14 @@ export default function SettingsPage() {
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="submit"
-            className="min-h-[44px] rounded bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2"
+            className="min-h-[44px] rounded bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2"
           >
             Save Settings
           </button>
           <button
             type="button"
             onClick={handleTestAi}
-            className="min-h-[44px] rounded border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2"
+            className="min-h-[44px] rounded border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2"
           >
             Test AI Endpoint
           </button>

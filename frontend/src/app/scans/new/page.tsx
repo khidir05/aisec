@@ -359,7 +359,7 @@ export default function NewScanPage() {
           <h2 className="text-base font-bold">3. Pre-Test Document Export &amp; AI Model</h2>
           <p className="text-xs text-slate-600 dark:text-slate-400">
             Endpoint URL and API Key are managed in{" "}
-            <Link href="/settings" className="font-semibold text-accent underline underline-offset-2 hover:text-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600">
+            <Link href="/settings" className="font-semibold text-accent underline underline-offset-2 hover:text-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600">
               Settings
             </Link>
             .
@@ -371,7 +371,7 @@ export default function NewScanPage() {
             <select
               value={reportFormat}
               onChange={(e) => setReportFormat(e.target.value as ReportFormat)}
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
             >
               <option value="markdown">Markdown (.md)</option>
               <option value="pdf">PDF (.pdf)</option>
@@ -383,7 +383,7 @@ export default function NewScanPage() {
             <select
               value={reportLanguage}
               onChange={(e) => setReportLanguage(e.target.value)}
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
             >
               <option value="id">Bahasa Indonesia</option>
               <option value="en">English</option>
@@ -396,7 +396,7 @@ export default function NewScanPage() {
               value={aiModel}
               onChange={(e) => setAiModel(e.target.value)}
               placeholder="llama3.1 / gpt-4o-mini"
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
             />
           </label>
         </div>
@@ -406,7 +406,7 @@ export default function NewScanPage() {
             type="checkbox"
             checked={autoExport}
             onChange={(e) => setAutoExport(e.target.checked)}
-            className="h-4 w-4 accent-teal-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+            className="h-4 w-4 accent-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
           />
           Auto-export document after scan finishes
         </label>

@@ -261,7 +261,7 @@ export function CrucialKeyModal({
             <label
               className={`cursor-pointer rounded border p-3 text-xs ${
                 mode === "EPHEMERAL"
-                  ? "border-accent bg-teal-50/70 dark:bg-teal-950/40"
+                  ? "border-accent bg-red-50/70 dark:border-red-600 dark:bg-red-950/40"
                   : "border-slate-200 dark:border-slate-800"
               }`}
             >
@@ -282,7 +282,7 @@ export function CrucialKeyModal({
             <label
               className={`cursor-pointer rounded border p-3 text-xs ${
                 mode === "PERSISTENT"
-                  ? "border-accent bg-teal-50/70 dark:bg-teal-950/40"
+                  ? "border-accent bg-red-50/70 dark:border-red-600 dark:bg-red-950/40"
                   : "border-slate-200 dark:border-slate-800"
               }`}
             >

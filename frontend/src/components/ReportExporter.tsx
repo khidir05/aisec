@@ -51,7 +51,7 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
           </h2>
           <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
             Generates a structured security and performance report grounded in verified findings. AI Endpoint URL and API Key are configured in{" "}
-            <Link href="/settings" className="font-semibold text-accent underline underline-offset-2 hover:text-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600">
+            <Link href="/settings" className="font-semibold text-accent underline underline-offset-2 hover:text-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600">
               Settings
             </Link>
             .
@@ -62,7 +62,7 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
           type="button"
           disabled={exporting}
           onClick={handleGenerate}
-          className="min-h-[44px] rounded bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2"
+          className="min-h-[44px] rounded bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2"
         >
           {exporting ? "Generating Document..." : "Generate Report Document"}
         </button>
@@ -74,7 +74,7 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
           <select
             value={format}
             onChange={(e) => setFormat(e.target.value as ReportFormat)}
-            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
           >
             <option value="markdown">Markdown (.md)</option>
             <option value="pdf">PDF (.pdf)</option>
@@ -87,7 +87,7 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
           <select
             value={language}
             onChange={(e) => setLanguage(e.target.value)}
-            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
           >
             <option value="id">Bahasa Indonesia</option>
             <option value="en">English</option>
@@ -101,7 +101,7 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
             value={model}
             onChange={(e) => setModel(e.target.value)}
             placeholder="llama3.1 / gpt-4o-mini"
-            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
           />
         </label>
       </div>

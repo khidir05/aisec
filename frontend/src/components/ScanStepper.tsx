@@ -44,7 +44,7 @@ export function ScanStepper({ state }: { state: ScanState }) {
                 isWaitKey
                   ? "border-amber-500 bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
                   : isActive
-                  ? "border-accent bg-teal-50 text-teal-900 dark:bg-teal-950/50 dark:text-teal-200"
+                  ? "border-accent bg-red-50 text-red-900 dark:border-red-600 dark:bg-red-950/50 dark:text-red-200"
                   : isDone
                   ? "border-emerald-300 bg-emerald-50/70 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300"
                   : "border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400"

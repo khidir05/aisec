@@ -29,22 +29,29 @@ export function TopNav() {
   ];
 
   return (
-    <header className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-      <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3 sm:px-6">
-        <div className="flex items-center gap-6">
+    <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-sm">
+      <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
+        <div className="flex flex-wrap items-center gap-4 sm:gap-6">
           <Link
             href="/"
-            className="flex items-center gap-2 text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100"
+            aria-label="aisec Dashboard"
+            className="inline-flex min-h-[44px] items-center rounded py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
           >
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src="/logo/7.png"
-              alt="aisec logo"
-              className="h-8 w-8 rounded object-contain"
+              alt="aisec Automated Inspection & Security"
+              className="h-9 w-auto object-contain dark:hidden sm:h-10"
+            />
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/logo/8.png"
+              alt="aisec Automated Inspection & Security"
+              className="hidden h-9 w-auto object-contain dark:block sm:h-10"
             />
           </Link>
 
-          <nav aria-label="Primary navigation" className="flex items-center gap-1">
+          <nav aria-label="Primary navigation" className="flex flex-wrap items-center gap-1">
             {navLinks.map((item) => {
               const active =
                 item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
@@ -52,10 +59,10 @@ export function TopNav() {
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`min-h-[40px] inline-flex items-center rounded px-3 py-1.5 text-sm font-medium transition-colors ${
+                  className={`min-h-[44px] inline-flex items-center rounded px-3 py-1.5 text-xs sm:text-sm font-medium transition-colors ${
                     active
-                      ? "bg-teal-50 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300"
-                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                      ? "border border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/60 dark:text-red-200"
+                      : "border border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
                   }`}
                 >
                   {item.label}
@@ -69,7 +76,7 @@ export function TopNav() {
           type="button"
           onClick={toggleTheme}
           aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
-          className="min-h-[40px] rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+          className="min-h-[44px] rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:border-red-300 hover:bg-red-50 hover:text-red-800 dark:hover:border-red-800 dark:hover:bg-red-950/40 dark:hover:text-red-200 transition-colors"
         >
           {dark ? "Light Mode" : "Dark Mode"}
         </button>
