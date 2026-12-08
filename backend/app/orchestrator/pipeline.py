@@ -601,10 +601,23 @@ async def export_scan_document(scan_id: str, override_config: dict[str, Any] | N
             raise ValueError("Scan report is not available for export yet.")
 
         merged_cfg = dict(job.pretest_report_config or {})
+        override_ai: dict[str, Any] = {}
         if override_config:
             for k, v in override_config.items():
-                if v is not None:
+                if k == "ai" and isinstance(v, dict):
+                    override_ai = {ak: av for ak, av in v.items() if av is not None}
+                elif v is not None:
                     merged_cfg[k] = v
+
+        merged_ai = dict(merged_cfg.get("ai") or {})
+        merged_ai.update(override_ai)
+        if app_cfg:
+            if not override_ai.get("base_url") and app_cfg.ai_base_url:
+                merged_ai["base_url"] = app_cfg.ai_base_url
+            if not override_ai.get("model") and not merged_ai.get("model") and app_cfg.ai_model:
+                merged_ai["model"] = app_cfg.ai_model
+        if merged_ai:
+            merged_cfg["ai"] = merged_ai
 
         pretest = PretestReportConfigSchema(**merged_cfg)
         if not pretest.ai.api_key:

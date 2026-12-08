@@ -183,11 +183,18 @@ class UnifiedReportSchema(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class AIConfigOverrideSchema(BaseModel):
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
 class ExportDocumentRequest(BaseModel):
     format: ReportFormat | None = None
     language: str | None = None
     sections: list[str] | None = None
-    ai: AIConfigSchema | None = None
+    ai: AIConfigOverrideSchema | None = None
 
 
 class ReplayRequestPayload(BaseModel):

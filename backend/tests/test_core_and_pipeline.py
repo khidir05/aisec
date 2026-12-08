@@ -1280,6 +1280,15 @@ def test_settings_redaction_toggle_affects_scan_and_repeater():
             report = client.get(f"/api/scans/{scan_id}/report").json()
             assert "har_secret_tok_55" in json.dumps(report["endpoints"])
 
+            # Verify partial AI model override preserves Settings ai_base_url when exporting
+            client.put("/api/settings", json={"ai_base_url": "http://127.0.0.1:59996/v1", "ai_model": "llama3.1"})
+            partial_exp = client.post(
+                f"/api/scans/{scan_id}/export",
+                json={"format": "markdown", "language": "en", "ai": {"model": "custom-model-v2"}},
+            )
+            assert partial_exp.status_code == 200
+            assert "http://127.0.0.1:59996/v1" in partial_exp.json()["content_markdown"]
+
             # Restore default redaction setting
             s_restore = client.put("/api/settings", json={"redact_sensitive_data": True})
             assert s_restore.status_code == 200

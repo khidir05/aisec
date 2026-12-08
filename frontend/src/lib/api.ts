@@ -144,7 +144,7 @@ export const api = {
       format?: ReportFormat;
       language?: string;
       sections?: string[];
-      ai?: AIConfig;
+      ai?: Partial<AIConfig>;
     }
   ) => apiFetch<ReportDocumentItem>(`/api/scans/${scanId}/export`, { method: "POST", body: JSON.stringify(payload) }),
   downloadUrl: (scanId: string, docId: string) => `${getApiBase()}/api/scans/${scanId}/documents/${docId}/download`,

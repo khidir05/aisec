@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { api } from "@/lib/api";
 import type { PretestReportConfig, ReportDocumentItem, ReportFormat } from "@/lib/types";
@@ -14,8 +15,6 @@ interface ReportExporterProps {
 export function ReportExporter({ scanId, pretestConfig, documents, onExported }: ReportExporterProps) {
   const [format, setFormat] = useState<ReportFormat>(pretestConfig?.format || "markdown");
   const [language, setLanguage] = useState<string>(pretestConfig?.language || "id");
-  const [baseUrl, setBaseUrl] = useState<string>(pretestConfig?.ai?.base_url || "http://host.docker.internal:11434/v1");
-  const [apiKey, setApiKey] = useState<string>(pretestConfig?.ai?.api_key || "");
   const [model, setModel] = useState<string>(pretestConfig?.ai?.model || "llama3.1");
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -30,9 +29,7 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
         language,
         sections: pretestConfig?.sections,
         ai: {
-          base_url: baseUrl,
-          api_key: apiKey,
-          model,
+          model: model.trim() || undefined,
           temperature: pretestConfig?.ai?.temperature ?? 0.2,
         },
       });
@@ -50,10 +47,14 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
       <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-            Export Reporting Into Document (AI Endpoint)
+            Export Reporting Into Document
           </h2>
           <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-            Generates a structured security & performance report strictly grounded in verified findings.
+            Generates a structured security and performance report grounded in verified findings. AI Endpoint URL and API Key are configured in{" "}
+            <Link href="/settings" className="font-semibold text-accent underline underline-offset-2 hover:text-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600">
+              Settings
+            </Link>
+            .
           </p>
         </div>
 
@@ -61,19 +62,19 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
           type="button"
           disabled={exporting}
           onClick={handleGenerate}
-          className="min-h-[42px] rounded bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
+          className="min-h-[44px] rounded bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2"
         >
           {exporting ? "Generating Document..." : "Generate Report Document"}
         </button>
       </div>
 
-      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
         <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
           Format
           <select
             value={format}
             onChange={(e) => setFormat(e.target.value as ReportFormat)}
-            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
           >
             <option value="markdown">Markdown (.md)</option>
             <option value="pdf">PDF (.pdf)</option>
@@ -86,21 +87,11 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
           <select
             value={language}
             onChange={(e) => setLanguage(e.target.value)}
-            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
           >
             <option value="id">Bahasa Indonesia</option>
             <option value="en">English</option>
           </select>
-        </label>
-
-        <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-          AI Endpoint URL
-          <input
-            type="text"
-            value={baseUrl}
-            onChange={(e) => setBaseUrl(e.target.value)}
-            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
-          />
         </label>
 
         <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -109,18 +100,8 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
             type="text"
             value={model}
             onChange={(e) => setModel(e.target.value)}
-            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
-          />
-        </label>
-
-        <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-          API Key (optional for local)
-          <input
-            type="password"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder="Uses saved key if blank"
-            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
+            placeholder="llama3.1 / gpt-4o-mini"
+            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
           />
         </label>
       </div>

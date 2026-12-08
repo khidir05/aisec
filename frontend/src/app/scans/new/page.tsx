@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
@@ -45,7 +46,6 @@ export default function NewScanPage() {
   const [autoExport, setAutoExport] = useState(false);
   const [aiBaseUrl, setAiBaseUrl] = useState("http://host.docker.internal:11434/v1");
   const [aiModel, setAiModel] = useState("llama3.1");
-  const [aiApiKey, setAiApiKey] = useState("");
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -117,7 +117,7 @@ export default function NewScanPage() {
           auto_export: autoExport,
           ai: {
             base_url: aiBaseUrl.trim(),
-            api_key: aiApiKey.trim(),
+            api_key: "",
             model: aiModel.trim(),
             temperature: 0.2,
           },
@@ -353,16 +353,25 @@ export default function NewScanPage() {
         </details>
       </section>
 
-      {/* Section 3: Pre-test Report & AI Endpoint Configuration */}
+      {/* Section 3: Pre-test Report & AI Model Configuration */}
       <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
-        <h2 className="text-base font-bold">3. Pre-Test Document Export & AI Endpoint</h2>
+        <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+          <h2 className="text-base font-bold">3. Pre-Test Document Export &amp; AI Model</h2>
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            Endpoint URL and API Key are managed in{" "}
+            <Link href="/settings" className="font-semibold text-accent underline underline-offset-2 hover:text-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600">
+              Settings
+            </Link>
+            .
+          </p>
+        </div>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <label className="block text-xs font-medium">
             Document Format
             <select
               value={reportFormat}
               onChange={(e) => setReportFormat(e.target.value as ReportFormat)}
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
             >
               <option value="markdown">Markdown (.md)</option>
               <option value="pdf">PDF (.pdf)</option>
@@ -374,28 +383,11 @@ export default function NewScanPage() {
             <select
               value={reportLanguage}
               onChange={(e) => setReportLanguage(e.target.value)}
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
             >
               <option value="id">Bahasa Indonesia</option>
               <option value="en">English</option>
             </select>
-          </label>
-          <label className="flex items-center gap-2 pt-5 text-sm">
-            <input type="checkbox" checked={autoExport} onChange={(e) => setAutoExport(e.target.checked)} />
-            Auto-export document after scan finishes
-          </label>
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-          <label className="block text-xs font-medium">
-            AI Endpoint Base URL (Cloud or Local)
-            <input
-              type="text"
-              value={aiBaseUrl}
-              onChange={(e) => setAiBaseUrl(e.target.value)}
-              placeholder="http://host.docker.internal:11434/v1"
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
-            />
           </label>
           <label className="block text-xs font-medium">
             AI Model Name
@@ -404,20 +396,20 @@ export default function NewScanPage() {
               value={aiModel}
               onChange={(e) => setAiModel(e.target.value)}
               placeholder="llama3.1 / gpt-4o-mini"
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
-            />
-          </label>
-          <label className="block text-xs font-medium">
-            AI API Key (optional for local)
-            <input
-              type="password"
-              value={aiApiKey}
-              onChange={(e) => setAiApiKey(e.target.value)}
-              placeholder="Uses global setting if blank"
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
+              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
             />
           </label>
         </div>
+
+        <label className="flex min-h-[44px] items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            checked={autoExport}
+            onChange={(e) => setAutoExport(e.target.checked)}
+            className="h-4 w-4 accent-teal-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+          />
+          Auto-export document after scan finishes
+        </label>
 
         <div>
           <div className="text-xs font-medium text-slate-700 dark:text-slate-300">Report Sections to Include</div>
