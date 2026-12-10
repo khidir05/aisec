@@ -1,7 +1,7 @@
 "use client";
 
 import { useParams, useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CrucialKeyModal } from "@/components/CrucialKeyModal";
 import { DevToolsViewer } from "@/components/DevToolsViewer";
 import { ReportExporter } from "@/components/ReportExporter";
@@ -25,6 +25,7 @@ export default function ScanDetailPage() {
   const [report, setReport] = useState<UnifiedReport | null>(null);
   const [logs, setLogs] = useState<ScanLogItem[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
+  const modalDismissedRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -34,7 +35,11 @@ export default function ScanDetailPage() {
       setScan(job);
       setLogs(logList);
       if (job.state === "WAITING_CRUCIAL_KEY") {
-        setModalOpen(true);
+        if (!modalDismissedRef.current) {
+          setModalOpen(true);
+        }
+      } else {
+        modalDismissedRef.current = false;
       }
       if (job.has_report) {
         const rep = await api.getScanReport(scanId);
@@ -185,7 +190,10 @@ export default function ScanDetailPage() {
           {scan.state === "WAITING_CRUCIAL_KEY" && (
             <button
               type="button"
-              onClick={() => setModalOpen(true)}
+              onClick={() => {
+                modalDismissedRef.current = false;
+                setModalOpen(true);
+              }}
               className="min-h-[40px] rounded bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700"
             >
               Input Crucial Key to Resume
@@ -242,7 +250,10 @@ export default function ScanDetailPage() {
         open={modalOpen}
         prompt={scan.crucial_key_prompt}
         defaultMode={scan.secret_mode === "PERSISTENT" ? "PERSISTENT" : "EPHEMERAL"}
-        onClose={() => setModalOpen(false)}
+        onClose={() => {
+          modalDismissedRef.current = true;
+          setModalOpen(false);
+        }}
         onSubmit={handleCrucialKeySubmit}
       />
     </div>

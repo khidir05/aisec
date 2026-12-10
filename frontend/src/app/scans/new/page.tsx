@@ -196,26 +196,26 @@ export default function NewScanPage() {
       {/* Section 2: Engines & Crucial Key Defaults */}
       <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
         <h2 className="text-base font-bold">2. Engines, Rate Limits & Crucial Key Policy</h2>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-5 text-sm">
-          <label className="flex items-center gap-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 text-sm">
+          <label className="flex min-w-0 items-center gap-2">
             <input type="checkbox" checked={enableZap} onChange={(e) => setEnableZap(e.target.checked)} />
-            Web Discovery & Scanner
+            <span>Web Discovery &amp; Scanner</span>
           </label>
-          <label className="flex items-center gap-2">
+          <label className="flex min-w-0 items-center gap-2">
             <input type="checkbox" checked={enableAjaxSpider} onChange={(e) => setEnableAjaxSpider(e.target.checked)} />
-            SPA / JS Crawler
+            <span>SPA / JS Crawler</span>
           </label>
-          <label className="flex items-center gap-2">
+          <label className="flex min-w-0 items-center gap-2">
             <input type="checkbox" checked={enableProxyCapture} onChange={(e) => setEnableProxyCapture(e.target.checked)} />
-            Live Traffic Proxy (:17488)
+            <span>Live Traffic Proxy (:17488)</span>
           </label>
-          <label className="flex items-center gap-2">
+          <label className="flex min-w-0 items-center gap-2">
             <input type="checkbox" checked={enableSqlmap} onChange={(e) => setEnableSqlmap(e.target.checked)} />
-            SQL &amp; Fast Injection (GET/POST/PUT/PATCH/DELETE)
+            <span>SQL &amp; Fast Injection (GET, POST, PUT, PATCH, DELETE)</span>
           </label>
-          <label className="flex items-center gap-2">
+          <label className="flex min-w-0 items-center gap-2">
             <input type="checkbox" checked={enableK6} onChange={(e) => setEnableK6(e.target.checked)} />
-            Load &amp; Step-Ramp Test (k6)
+            <span>Load &amp; Step-Ramp Test (k6)</span>
           </label>
         </div>
 
@@ -319,7 +319,7 @@ export default function NewScanPage() {
             Optional: Import Proxy XML or HAR Traffic (Upload File or Paste)
           </summary>
           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <label className="block font-medium">
                 Upload HAR File (.har / .json)
                 <input
@@ -344,7 +344,7 @@ export default function NewScanPage() {
                 />
               </label>
             </div>
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <label className="block font-medium">
                 Upload Proxy XML File (.xml)
                 <input

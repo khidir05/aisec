@@ -358,8 +358,12 @@ fn extract_targets_from_body(
                 if is_url_in_scope(&action_url, scopes) {
                     if method == "GET" {
                         if !encoded.is_empty() {
-                            let sep = if action_url.contains('?') { '&' } else { '?' };
-                            raw_refs.push(format!("{action_url}{sep}{encoded}"));
+                            if let Ok(mut parsed_action) = Url::parse(&action_url) {
+                                parsed_action.set_query(Some(&encoded));
+                                raw_refs.push(parsed_action.to_string());
+                            } else {
+                                raw_refs.push(action_url);
+                            }
                         } else {
                             raw_refs.push(action_url);
                         }

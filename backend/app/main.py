@@ -175,6 +175,56 @@ async def delete_credential(credential_id: str, db: AsyncSession = Depends(get_d
     return {"status": "deleted"}
 
 
+async def _delete_project_if_idle(project: Project, db: AsyncSession) -> bool:
+    active_states = {
+        ScanState.START_TESTING.value,
+        ScanState.PROCESS_TESTING_PHASE_1.value,
+        ScanState.PROCESS_TESTING_CONTINUE.value,
+    }
+    scans = (await db.execute(select(ScanJob).where(ScanJob.project_id == project.id))).scalars().all()
+    if any(s.state in active_states for s in scans):
+        return False
+    for s in scans:
+        await _cleanup_scan_files(s.id, db)
+        await ephemeral_store.wipe(s.id)
+    await db.delete(project)
+    return True
+
+
+@app.delete("/api/projects/{project_id}")
+async def delete_project(project_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    project = await db.get(Project, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    deleted = await _delete_project_if_idle(project, db)
+    if not deleted:
+        raise HTTPException(status_code=409, detail="Cannot remove project while a scan is actively running.")
+    await db.commit()
+    return {"status": "deleted", "id": project_id}
+
+
+@app.delete("/api/projects")
+async def clear_projects_and_credentials(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    creds = (await db.execute(select(ProjectCredential))).scalars().all()
+    deleted_creds = 0
+    for c in creds:
+        await db.delete(c)
+        deleted_creds += 1
+
+    projects = (await db.execute(select(Project))).scalars().all()
+    deleted_projects = 0
+    for proj in projects:
+        if await _delete_project_if_idle(proj, db):
+            deleted_projects += 1
+
+    await db.commit()
+    return {
+        "status": "cleared",
+        "deleted_projects": deleted_projects,
+        "deleted_credentials": deleted_creds,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Scans Lifecycle
 # ---------------------------------------------------------------------------

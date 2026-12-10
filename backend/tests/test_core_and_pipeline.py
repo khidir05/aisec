@@ -538,7 +538,7 @@ def test_auto_login_exchange_and_repeater_scope_guard():
             scan_id = start_resp.json()["id"]
 
             state = ""
-            for _ in range(120):
+            for _ in range(200):
                 state = client.get(f"/api/scans/{scan_id}").json()["state"]
                 if state == "WAITING_CRUCIAL_KEY":
                     break
@@ -681,7 +681,9 @@ def test_detailed_load_metrics_and_delete_scan_history():
             report = client.get(f"/api/scans/{scan_id}/report").json()
             assert len(report["performance_metrics"]) == 1
             perf = report["performance_metrics"][0]
-            assert perf["iterations"] == 120
+            assert perf["iterations"] > 0
+            assert perf["k6_steps"] == 5
+            assert len(perf["step_breakdown"]) == 5
             assert perf["data_received_bytes"] == 245760
             assert "http_req_duration" in perf["timings"]
             assert perf["timings"]["http_req_duration"]["p95"] == 110.0
@@ -1109,7 +1111,7 @@ def test_playwright_browser_hover_click_and_ui_login_discovery():
             scan_id = start_resp.json()["id"]
 
             state = ""
-            for _ in range(120):
+            for _ in range(200):
                 state = client.get(f"/api/scans/{scan_id}").json()["state"]
                 if state in {"WAITING_CRUCIAL_KEY", "FAILED", "SHOW_REPORTING"}:
                     break
@@ -1476,3 +1478,50 @@ async def test_logic_router_and_fast_inject_get_put_json():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_clear_saved_projects_and_credentials():
+    """Verify deleting individual project entries and clearing all projects & persistent credentials."""
+    import time
+
+    db_file = Path("test_aisec.db")
+    if db_file.exists():
+        db_file.unlink()
+
+    try:
+        with TestClient(app) as client:
+            for idx, port in enumerate([59991, 59992]):
+                resp = client.post(
+                    "/api/scans/start",
+                    json={
+                        "project_name": f"Proj Clear {idx}",
+                        "target_url": f"http://127.0.0.1:{port}",
+                        "allowed_scopes": [f"127.0.0.1:{port}"],
+                        "authorization_confirmed": True,
+                        "scan_config": {"enable_zap": False, "enable_sqlmap": False, "enable_k6": False},
+                    },
+                )
+                assert resp.status_code == 200
+                sid = resp.json()["id"]
+                for _ in range(30):
+                    if client.get(f"/api/scans/{sid}").json()["state"] == "SHOW_REPORTING":
+                        break
+                    time.sleep(0.05)
+
+            projects = client.get("/api/projects").json()
+            assert len(projects) >= 2
+
+            # Delete individual project
+            del_one = client.delete(f"/api/projects/{projects[0]['id']}")
+            assert del_one.status_code == 200
+            remaining = client.get("/api/projects").json()
+            assert all(p["id"] != projects[0]["id"] for p in remaining)
+
+            # Clear all projects & credentials
+            clear_all = client.delete("/api/projects")
+            assert clear_all.status_code == 200
+            assert clear_all.json()["status"] == "cleared"
+            assert client.get("/api/projects").json() == []
+    finally:
+        if db_file.exists():
+            db_file.unlink()

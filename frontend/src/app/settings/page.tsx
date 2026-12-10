@@ -21,6 +21,8 @@ export default function SettingsPage() {
   const [credsByProject, setCredsByProject] = useState<Record<string, ProjectCredentialItem[]>>({});
   const [proxyStatus, setProxyStatus] = useState<{ online: boolean; proxy_port: number } | null>(null);
   const [proxyMsg, setProxyMsg] = useState<string | null>(null);
+  const [credBusy, setCredBusy] = useState(false);
+  const [credMsg, setCredMsg] = useState<string | null>(null);
 
   const loadData = async () => {
     setLoadingSettings(true);
@@ -96,8 +98,43 @@ export default function SettingsPage() {
   };
 
   const handleDeleteCred = async (credId: string) => {
-    await api.deleteCredential(credId);
-    await loadData();
+    setCredMsg(null);
+    setCredBusy(true);
+    try {
+      await api.deleteCredential(credId);
+      await loadData();
+    } catch (err) {
+      setCredMsg(err instanceof Error ? err.message : "Failed to delete credential");
+    } finally {
+      setCredBusy(false);
+    }
+  };
+
+  const handleDeleteProject = async (projectId: string) => {
+    setCredMsg(null);
+    setCredBusy(true);
+    try {
+      await api.deleteProject(projectId);
+      await loadData();
+    } catch (err) {
+      setCredMsg(err instanceof Error ? err.message : "Failed to remove project");
+    } finally {
+      setCredBusy(false);
+    }
+  };
+
+  const handleClearAllProjects = async () => {
+    setCredMsg(null);
+    setCredBusy(true);
+    try {
+      const res = await api.clearProjects();
+      setCredMsg(`Cleared ${res.deleted_projects} project(s) and ${res.deleted_credentials} credential(s).`);
+      await loadData();
+    } catch (err) {
+      setCredMsg(err instanceof Error ? err.message : "Failed to clear projects and credentials");
+    } finally {
+      setCredBusy(false);
+    }
   };
 
   return (
@@ -319,7 +356,29 @@ export default function SettingsPage() {
       </section>
 
       <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-        <h2 className="text-base font-bold">Saved Persistent Crucial Keys (AES-256-GCM Encrypted)</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold">Saved Persistent Crucial Keys (AES-256-GCM Encrypted)</h2>
+            <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+              Manage stored project login keys or remove idle project records and their history.
+            </p>
+          </div>
+          {projects.length > 0 && (
+            <button
+              type="button"
+              disabled={credBusy}
+              onClick={handleClearAllProjects}
+              className="min-h-[36px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-red-400 hover:bg-red-50 hover:text-red-800 dark:hover:border-red-800 dark:hover:bg-red-950/40 dark:hover:text-red-200 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+            >
+              {credBusy ? "Clearing..." : "Clear All"}
+            </button>
+          )}
+        </div>
+        {credMsg && (
+          <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-700 dark:text-slate-300">
+            {credMsg}
+          </div>
+        )}
         {projects.length === 0 ? (
           <p className="text-sm text-slate-600 dark:text-slate-400">No projects with saved credentials yet.</p>
         ) : (
@@ -328,9 +387,19 @@ export default function SettingsPage() {
               const creds = credsByProject[p.id] || [];
               return (
                 <div key={p.id} className="rounded border border-slate-200 dark:border-slate-800 p-3">
-                  <div className="flex items-center justify-between">
-                    <div className="font-semibold text-sm">{p.name}</div>
-                    <div className="font-mono text-xs text-slate-500">{p.target_url}</div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm">{p.name}</div>
+                      <div className="truncate font-mono text-xs text-slate-500">{p.target_url}</div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={credBusy}
+                      onClick={() => handleDeleteProject(p.id)}
+                      className="min-h-[32px] rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 hover:border-red-400 hover:bg-red-50 hover:text-red-800 dark:hover:border-red-800 dark:hover:bg-red-950/40 dark:hover:text-red-200 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                    >
+                      Remove
+                    </button>
                   </div>
                   {creds.length === 0 ? (
                     <p className="mt-1 text-xs text-slate-500">No persistent credentials stored.</p>

@@ -658,7 +658,11 @@ class PlaywrightBrowserCrawler:
                         inputs = form.get("inputs") or []
                         encoded = "&".join(f"{k}={v}" for k, v in inputs)
                         if method == "GET":
-                            target_get = f"{action_u}{'&' if '?' in action_u else '?'}{encoded}" if encoded else action_u
+                            if encoded:
+                                ap = urlparse(action_u)
+                                target_get = urlunparse((ap.scheme, ap.netloc, ap.path, "", encoded, ""))
+                            else:
+                                target_get = action_u
                             enqueue_url(target_get, depth=depth + 1)
                         else:
                             fkey = (method, action_u, 200)

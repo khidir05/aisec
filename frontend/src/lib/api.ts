@@ -98,6 +98,12 @@ export const api = {
   getScanReport: (scanId: string) => apiFetch<UnifiedReport>(`/api/scans/${scanId}/report`),
   getScanLogs: (scanId: string) => apiFetch<ScanLogItem[]>(`/api/scans/${scanId}/logs`),
   listProjects: () => apiFetch<ProjectItem[]>("/api/projects"),
+  deleteProject: (projectId: string) =>
+    apiFetch<{ status: string; id: string }>(`/api/projects/${projectId}`, { method: "DELETE" }),
+  clearProjects: () =>
+    apiFetch<{ status: string; deleted_projects: number; deleted_credentials: number }>("/api/projects", {
+      method: "DELETE",
+    }),
   listProjectCredentials: (projectId: string) =>
     apiFetch<ProjectCredentialItem[]>(`/api/projects/${projectId}/credentials`),
   deleteCredential: (credId: string) =>

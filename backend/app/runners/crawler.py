@@ -292,8 +292,8 @@ def extract_discovered_targets(
             encoded = urlencode(inputs) if inputs else ""
             if form["method"] == "GET":
                 if encoded:
-                    sep = "&" if "?" in action_url else "?"
-                    raw_refs.append(f"{action_url}{sep}{encoded}")
+                    ap = urlparse(action_url)
+                    raw_refs.append(urlunparse((ap.scheme, ap.netloc, ap.path, "", encoded, "")))
                 else:
                     raw_refs.append(action_url)
             else:
