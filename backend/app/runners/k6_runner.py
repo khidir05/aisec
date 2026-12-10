@@ -1,4 +1,4 @@
-"""Grafana k6 runner: generates load/spike/rate-limit JS scripts and parses metrics."""
+"""Grafana k6 runner: generates multi-step ramping VU load scripts, detects breaking points, and parses metrics."""
 
 from __future__ import annotations
 
@@ -17,35 +17,89 @@ from app.core.security import LogRedactor
 from app.runners.base_runner import BaseRunner, LogSink, RunnerResult
 
 
+def compute_k6_stages(max_vus: int, duration_seconds: int, steps: int = 5) -> list[dict[str, int]]:
+    """Divide max_vus into ascending incremental load stages over duration_seconds."""
+    safe_vus = max(1, int(max_vus))
+    safe_steps = max(1, min(int(steps or 1), 50))
+    safe_dur = max(safe_steps, int(duration_seconds))
+
+    base_step_dur = safe_dur // safe_steps
+    remainder = safe_dur % safe_steps
+
+    stages: list[dict[str, int]] = []
+    for idx in range(1, safe_steps + 1):
+        target_vus = safe_vus if idx == safe_steps else max(1, round((safe_vus * idx) / safe_steps))
+        step_dur = base_step_dur + (1 if idx > (safe_steps - remainder) else 0)
+        stages.append({"step": idx, "target_vus": target_vus, "duration_seconds": max(1, step_dur)})
+    return stages
+
+
 def build_k6_script(
     endpoints: list[str],
     vus: int,
     duration_seconds: int,
     auth_headers: dict[str, str] | None = None,
+    steps: int = 5,
 ) -> str:
-    """Build a Grafana k6 script with ramp-up, spike, thresholds, and 429 rate-limit tracking."""
-    ramp = max(2, duration_seconds // 4)
-    steady = max(3, duration_seconds // 2)
-    down = max(2, duration_seconds - ramp - steady)
-    spike_vus = max(vus, int(vus * 1.3))
+    """Build a Grafana k6 step-ramp script tracking per-step latency, errors, and breaking point."""
+    stages = compute_k6_stages(vus, duration_seconds, steps=steps)
+    stage_js = ",\n    ".join(
+        f"{{ duration: '{s['duration_seconds']}s', target: {s['target_vus']} }}" for s in stages
+    )
 
+    stage_ends_sec: list[int] = []
+    acc = 0
+    for s in stages:
+        acc += s["duration_seconds"]
+        stage_ends_sec.append(acc)
+
+    step_count = len(stages)
     headers_json = json.dumps(auth_headers or {})
     urls_json = json.dumps(endpoints)
+    stage_ends_json = json.dumps(stage_ends_sec)
 
     return f"""import http from 'k6/http';
 import {{ check, sleep }} from 'k6';
-import {{ Counter }} from 'k6/metrics';
+import {{ Counter, Rate, Trend }} from 'k6/metrics';
+import exec from 'k6/execution';
 
 const rateLimited429 = new Counter('rate_limited_429');
 const TARGET_URLS = {urls_json};
 const CUSTOM_HEADERS = {headers_json};
+const STAGE_ENDS_SEC = {stage_ends_json};
+const STEP_COUNT = {step_count};
+const FALLBACK_START_MS = Date.now();
+
+const stepReqs = [];
+const stepErrors = [];
+const stepFailed = [];
+const stepDuration = [];
+for (let i = 1; i <= STEP_COUNT; i++) {{
+  stepReqs.push(new Counter(`step_${{i}}_reqs`));
+  stepErrors.push(new Counter(`step_${{i}}_errors`));
+  stepFailed.push(new Rate(`step_${{i}}_failed`));
+  stepDuration.push(new Trend(`step_${{i}}_duration`));
+}}
+
+function resolveStepIndex() {{
+  let elapsedSec = (Date.now() - FALLBACK_START_MS) / 1000.0;
+  try {{
+    if (exec && exec.instance && typeof exec.instance.currentTestRunDuration === 'number') {{
+      elapsedSec = exec.instance.currentTestRunDuration / 1000.0;
+    }}
+  }} catch (_e) {{}}
+  for (let i = 0; i < STAGE_ENDS_SEC.length; i++) {{
+    if (elapsedSec <= STAGE_ENDS_SEC[i]) {{
+      return i;
+    }}
+  }}
+  return STEP_COUNT - 1;
+}}
 
 export const options = {{
   summaryTrendStats: ['avg', 'min', 'med', 'max', 'p(90)', 'p(95)'],
   stages: [
-    {{ duration: '{ramp}s', target: {vus} }},
-    {{ duration: '{steady}s', target: {spike_vus} }},
-    {{ duration: '{down}s', target: 0 }},
+    {stage_js}
   ],
   thresholds: {{
     http_req_duration: ['p(95)<2000'],
@@ -54,18 +108,37 @@ export const options = {{
 }};
 
 export default function () {{
+  const stepIdx = resolveStepIndex();
   for (const url of TARGET_URLS) {{
-    const res = http.get(url, {{ headers: CUSTOM_HEADERS }});
+    const res = http.get(url, {{ headers: CUSTOM_HEADERS, timeout: '10s' }});
     if (res.status === 429) {{
       rateLimited429.add(1);
     }}
+    const isErr = res.status === 0 || res.status >= 500 || res.status === 429;
+    stepReqs[stepIdx].add(1);
+    if (isErr) {{
+      stepErrors[stepIdx].add(1);
+    }}
+    stepFailed[stepIdx].add(isErr ? 1 : 0);
+    stepDuration[stepIdx].add(res.timings && typeof res.timings.duration === 'number' ? res.timings.duration : 0);
+
     check(res, {{
-      'status is < 500': (r) => r.status < 500,
+      'status is < 500': (r) => r.status > 0 && r.status < 500,
     }});
   }}
   sleep(0.2);
 }}
 """
+
+
+def _classify_step_status(requests: int, err_pct: float, p95_ms: float) -> str:
+    if requests == 0:
+        return "OK"
+    if err_pct >= 25.0 or (err_pct >= 15.0 and p95_ms >= 2000.0):
+        return "DOWN"
+    if err_pct >= 5.0 or p95_ms >= 2000.0:
+        return "DEGRADED"
+    return "OK"
 
 
 class K6Runner(BaseRunner):
@@ -81,26 +154,44 @@ class K6Runner(BaseRunner):
         vus: int = 15,
         duration_seconds: int = 15,
         auth_headers: dict[str, str] | None = None,
+        steps: int = 5,
     ) -> RunnerResult:
         result = RunnerResult(source_tool=self.tool_name)
         settings = get_settings()
 
         safe_vus, safe_duration = scope_guard.clamp_k6_params(vus, duration_seconds)
+        safe_steps = scope_guard.clamp_k6_steps(steps)
+        stages = compute_k6_stages(safe_vus, safe_duration, steps=safe_steps)
+        effective_duration = sum(s["duration_seconds"] for s in stages)
+
         urls = [t["url"] for t in targets if scope_guard.is_url_in_scope(t.get("url", ""))]
         if not urls:
             urls = [scope_guard.target_url]
 
-        script_js = build_k6_script(urls, safe_vus, safe_duration, auth_headers=auth_headers)
-        await self.emit_log("INFO", f"Running Load & Stress Test (VUs={safe_vus}, duration={safe_duration}s) on {len(urls)} endpoint(s)...")
+        script_js = build_k6_script(
+            urls,
+            safe_vus,
+            effective_duration,
+            auth_headers=auth_headers,
+            steps=safe_steps,
+        )
+        await self.emit_log(
+            "INFO",
+            f"Running Step-Ramp Load Test (max_vus={safe_vus}, steps={safe_steps}, duration={effective_duration}s) on {len(urls)} endpoint(s)...",
+        )
         for load_url in urls[:20]:
-            await self.emit_log("INFO", f"[LOAD] GET {load_url} (vus={safe_vus}, duration={safe_duration}s)")
+            await self.emit_log(
+                "INFO",
+                f"[LOAD] GET {load_url} (max_vus={safe_vus}, steps={safe_steps}, duration={effective_duration}s)",
+            )
 
         exec_out = await self._execute(
             settings.RUNNER_MODE,
             settings.RUNNER_SERVICE_URL,
             settings.AISEC_RUNNER_TOKEN,
             script_js,
-            safe_duration + 30,
+            effective_duration + 45,
+            stages=stages,
         )
 
         stdout = self.redactor.redact_text(exec_out.get("stdout", ""))
@@ -130,6 +221,68 @@ class K6Runner(BaseRunner):
         count_429 = int(rl_429.get("count", 0) or 0)
         thresholds_passed = exec_out.get("exit_code", 0) == 0
 
+        # Parse step-by-step load ladder breakdown
+        step_breakdown: list[dict[str, Any]] = []
+        breaking_point_step: int | None = None
+        breaking_point_vus: int | None = None
+        breaking_reason: str | None = None
+        max_safe_vus: int | None = None
+
+        for st in stages:
+            idx = st["step"]
+            s_reqs = int((metrics_data.get(f"step_{idx}_reqs", {}).get("values") or {}).get("count", 0) or 0)
+            s_errs = int((metrics_data.get(f"step_{idx}_errors", {}).get("values") or {}).get("count", 0) or 0)
+            s_fail_vals = metrics_data.get(f"step_{idx}_failed", {}).get("values") or {}
+            s_dur_vals = metrics_data.get(f"step_{idx}_duration", {}).get("values") or {}
+
+            if "rate" in s_fail_vals:
+                s_err_pct = round(float(s_fail_vals.get("rate", 0.0) or 0.0) * 100.0, 2)
+            elif s_reqs > 0:
+                s_err_pct = round((s_errs / s_reqs) * 100.0, 2)
+            else:
+                s_err_pct = 0.0
+
+            s_avg = round(float(s_dur_vals.get("avg", 0.0) or 0.0), 2)
+            s_p95 = round(float(s_dur_vals.get("p(95)", 0.0) or 0.0), 2)
+            s_rps = round(s_reqs / max(1, st["duration_seconds"]), 2)
+            s_status = _classify_step_status(s_reqs, s_err_pct, s_p95)
+
+            step_entry = {
+                "step": idx,
+                "total_steps": safe_steps,
+                "target_vus": st["target_vus"],
+                "duration_seconds": st["duration_seconds"],
+                "requests": s_reqs,
+                "errors": s_errs,
+                "rps": s_rps,
+                "avg_latency_ms": s_avg,
+                "p95_latency_ms": s_p95,
+                "error_rate_percent": s_err_pct,
+                "status": s_status,
+            }
+            step_breakdown.append(step_entry)
+
+            if breaking_point_step is None:
+                if s_status in {"DEGRADED", "DOWN"}:
+                    breaking_point_step = idx
+                    breaking_point_vus = st["target_vus"]
+                    breaking_reason = (
+                        f"Status {s_status}: error rate {s_err_pct}%, p95 latency {s_p95}ms at {st['target_vus']} concurrent VUs"
+                    )
+                elif s_reqs > 0:
+                    max_safe_vus = st["target_vus"]
+
+            log_lvl = "WARN" if s_status in {"DEGRADED", "DOWN"} else "INFO"
+            await self.emit_log(
+                log_lvl,
+                f"[LOAD] Step {idx}/{safe_steps} ({st['target_vus']} VUs, {st['duration_seconds']}s): reqs={s_reqs}, rps={s_rps}, p95={s_p95}ms, err={s_err_pct}% -> {s_status}",
+            )
+
+        if breaking_point_step is not None and max_safe_vus is None:
+            max_safe_vus = 0
+        elif breaking_point_step is None and max_safe_vus is None:
+            max_safe_vus = safe_vus
+
         timing_keys = [
             "http_req_blocked",
             "http_req_connecting",
@@ -153,7 +306,7 @@ class K6Runner(BaseRunner):
                     "p95": round(float(vals.get("p(95)", 0.0) or 0.0), 3),
                 }
 
-        vus_max = int(vus_max_val.get("max") or vus_max_val.get("value") or max(safe_vus, int(safe_vus * 1.3)))
+        vus_max = int(vus_max_val.get("max") or vus_max_val.get("value") or safe_vus)
         iterations_count = int(iters.get("count", 0) or 0)
         iterations_rate = round(float(iters.get("rate", 0.0) or 0.0), 2)
         recv_bytes = int(data_recv.get("count", 0) or 0)
@@ -166,7 +319,8 @@ class K6Runner(BaseRunner):
                 "endpoint": url,
                 "vus": safe_vus,
                 "vus_max": vus_max,
-                "duration_seconds": safe_duration,
+                "k6_steps": safe_steps,
+                "duration_seconds": effective_duration,
                 "total_requests": total_reqs,
                 "rps": rps,
                 "iterations": iterations_count,
@@ -179,12 +333,48 @@ class K6Runner(BaseRunner):
                 "avg_latency_ms": avg_ms,
                 "error_rate_percent": err_rate_pct,
                 "rate_limited_429_count": count_429,
-                "thresholds_passed": thresholds_passed,
+                "thresholds_passed": thresholds_passed and breaking_point_step is None,
+                "max_safe_vus": max_safe_vus,
+                "breaking_point_step": breaking_point_step,
+                "breaking_point_vus": breaking_point_vus,
+                "breaking_reason": breaking_reason,
+                "step_breakdown": step_breakdown,
                 "timings": timings,
             }
             result.metrics.append(metric_entry)
 
-        if total_reqs > 0 and (not thresholds_passed or err_rate_pct >= 10.0 or p95_ms >= 2000.0):
+        if breaking_point_step is not None:
+            bp_row = next((s for s in step_breakdown if s["step"] == breaking_point_step), {})
+            is_down = bp_row.get("status") == "DOWN"
+            result.findings.append(
+                {
+                    "source_tool": "k6",
+                    "category": "Performance / Availability Breaking Point",
+                    "severity": "HIGH" if is_down else "MEDIUM",
+                    "title": f"Service {bp_row.get('status', 'DEGRADED')} at Step {breaking_point_step}/{safe_steps} ({breaking_point_vus} concurrent VUs)",
+                    "endpoint": urls[0],
+                    "parameter": None,
+                    "description": (
+                        f"During {safe_steps}-step ramp toward {safe_vus} VUs, the target degraded/failed starting at Step {breaking_point_step}/{safe_steps} "
+                        f"({breaking_point_vus} concurrent users): {breaking_reason}. Maximum stable capacity observed before breakdown: {max_safe_vus} VUs."
+                    ),
+                    "remediation": (
+                        "Scale worker processes/connection pools, optimize bottleneck queries above the breaking-point concurrency threshold, "
+                        "and implement backpressure or graceful HTTP 429 rate-limiting."
+                    ),
+                    "evidence": {
+                        "max_vus_target": safe_vus,
+                        "k6_steps": safe_steps,
+                        "breaking_point_step": breaking_point_step,
+                        "breaking_point_vus": breaking_point_vus,
+                        "max_safe_vus": max_safe_vus,
+                        "breaking_reason": breaking_reason,
+                        "step_snapshot": bp_row,
+                    },
+                    "raw_tool_output": stdout[-1500:],
+                }
+            )
+        elif total_reqs > 0 and (not thresholds_passed or err_rate_pct >= 10.0 or p95_ms >= 2000.0):
             severity = "HIGH" if err_rate_pct >= 25.0 else "MEDIUM"
             result.findings.append(
                 {
@@ -194,11 +384,12 @@ class K6Runner(BaseRunner):
                     "title": f"Performance threshold degraded (p95={p95_ms}ms, errors={err_rate_pct}%)",
                     "endpoint": urls[0],
                     "parameter": None,
-                    "description": f"Under {safe_vus} VUs over {safe_duration}s, load testing recorded p95 latency {p95_ms}ms and {err_rate_pct}% failed requests ({count_429} HTTP 429).",
+                    "description": f"Under {safe_vus} VUs across {safe_steps} steps ({effective_duration}s), load testing recorded p95 latency {p95_ms}ms and {err_rate_pct}% failed requests ({count_429} HTTP 429).",
                     "remediation": "Optimize slow database queries, enable caching/connection pooling, and configure graceful rate-limiting (HTTP 429) with Retry-After headers.",
                     "evidence": {
                         "vus": safe_vus,
                         "vus_max": vus_max,
+                        "k6_steps": safe_steps,
                         "rps": rps,
                         "p95_latency_ms": p95_ms,
                         "error_rate_percent": err_rate_pct,
@@ -208,7 +399,11 @@ class K6Runner(BaseRunner):
                 }
             )
 
-        await self.emit_log("INFO", f"Load test finished: {total_reqs} reqs, {rps} req/s, p95={p95_ms}ms, err={err_rate_pct}%.")
+        await self.emit_log(
+            "INFO",
+            f"Load test finished: {total_reqs} reqs, {rps} req/s, p95={p95_ms}ms, err={err_rate_pct}%"
+            + (f", breaking_point=Step {breaking_point_step}/{safe_steps} ({breaking_point_vus} VUs)" if breaking_point_step else ", all steps healthy"),
+        )
         return result
 
     async def _execute(
@@ -218,31 +413,46 @@ class K6Runner(BaseRunner):
         runner_token: str,
         script_js: str,
         timeout_seconds: int,
+        stages: list[dict[str, int]] | None = None,
     ) -> dict[str, Any]:
         if mode == "mock":
+            stage_list = stages or [{"step": 1, "target_vus": 15, "duration_seconds": 15}]
+            max_vu = max(s["target_vus"] for s in stage_list)
+            total_dur = sum(s["duration_seconds"] for s in stage_list)
+            total_reqs = 0
+            mock_metrics: dict[str, Any] = {
+                "data_received": {"values": {"count": 245760, "rate": 24576.0}},
+                "data_sent": {"values": {"count": 18432, "rate": 1843.2}},
+                "vus_max": {"values": {"value": max_vu, "min": 1, "max": max_vu}},
+                "http_req_blocked": {"values": {"avg": 1.1, "min": 0.01, "med": 0.02, "max": 12.4, "p(90)": 0.1, "p(95)": 0.2}},
+                "http_req_connecting": {"values": {"avg": 0.6, "min": 0.0, "med": 0.0, "max": 8.2, "p(90)": 0.0, "p(95)": 0.0}},
+                "http_req_duration": {"values": {"avg": 45.0, "min": 12.0, "med": 39.0, "max": 140.0, "p(90)": 85.0, "p(95)": 110.0}},
+                "http_req_receiving": {"values": {"avg": 2.4, "min": 0.1, "med": 1.8, "max": 15.0, "p(90)": 5.2, "p(95)": 7.1}},
+                "http_req_sending": {"values": {"avg": 0.05, "min": 0.01, "med": 0.04, "max": 0.5, "p(90)": 0.08, "p(95)": 0.1}},
+                "http_req_tls_handshaking": {"values": {"avg": 0.0, "min": 0.0, "med": 0.0, "max": 0.0, "p(90)": 0.0, "p(95)": 0.0}},
+                "http_req_waiting": {"values": {"avg": 42.55, "min": 11.2, "med": 37.0, "max": 130.0, "p(90)": 80.0, "p(95)": 102.0}},
+                "iteration_duration": {"values": {"avg": 246.0, "min": 212.0, "med": 240.0, "max": 345.0, "p(90)": 286.0, "p(95)": 312.0}},
+                "http_req_failed": {"values": {"rate": 0.0}},
+                "rate_limited_429": {"values": {"count": 0}},
+            }
+            for s in stage_list:
+                idx = s["step"]
+                s_reqs = max(5, s["target_vus"] * s["duration_seconds"])
+                total_reqs += s_reqs
+                s_avg = round(32.0 + idx * 3.5, 2)
+                s_p95 = round(65.0 + idx * 6.0, 2)
+                mock_metrics[f"step_{idx}_reqs"] = {"values": {"count": s_reqs}}
+                mock_metrics[f"step_{idx}_errors"] = {"values": {"count": 0}}
+                mock_metrics[f"step_{idx}_failed"] = {"values": {"rate": 0.0}}
+                mock_metrics[f"step_{idx}_duration"] = {"values": {"avg": s_avg, "p(95)": s_p95}}
+
+            mock_metrics["http_reqs"] = {"values": {"count": total_reqs, "rate": round(total_reqs / max(1, total_dur), 2)}}
+            mock_metrics["iterations"] = {"values": {"count": total_reqs, "rate": round(total_reqs / max(1, total_dur), 2)}}
             return {
                 "exit_code": 0,
-                "stdout": "load test mock execution finished",
+                "stdout": "load test mock step-ramp execution finished",
                 "stderr": "",
-                "summary": {
-                    "metrics": {
-                        "http_reqs": {"values": {"count": 120, "rate": 12.0}},
-                        "iterations": {"values": {"count": 120, "rate": 12.0}},
-                        "data_received": {"values": {"count": 245760, "rate": 24576.0}},
-                        "data_sent": {"values": {"count": 18432, "rate": 1843.2}},
-                        "vus_max": {"values": {"value": 15, "min": 1, "max": 15}},
-                        "http_req_blocked": {"values": {"avg": 1.1, "min": 0.01, "med": 0.02, "max": 12.4, "p(90)": 0.1, "p(95)": 0.2}},
-                        "http_req_connecting": {"values": {"avg": 0.6, "min": 0.0, "med": 0.0, "max": 8.2, "p(90)": 0.0, "p(95)": 0.0}},
-                        "http_req_duration": {"values": {"avg": 45.0, "min": 12.0, "med": 39.0, "max": 140.0, "p(90)": 85.0, "p(95)": 110.0}},
-                        "http_req_receiving": {"values": {"avg": 2.4, "min": 0.1, "med": 1.8, "max": 15.0, "p(90)": 5.2, "p(95)": 7.1}},
-                        "http_req_sending": {"values": {"avg": 0.05, "min": 0.01, "med": 0.04, "max": 0.5, "p(90)": 0.08, "p(95)": 0.1}},
-                        "http_req_tls_handshaking": {"values": {"avg": 0.0, "min": 0.0, "med": 0.0, "max": 0.0, "p(90)": 0.0, "p(95)": 0.0}},
-                        "http_req_waiting": {"values": {"avg": 42.55, "min": 11.2, "med": 37.0, "max": 130.0, "p(90)": 80.0, "p(95)": 102.0}},
-                        "iteration_duration": {"values": {"avg": 246.0, "min": 212.0, "med": 240.0, "max": 345.0, "p(90)": 286.0, "p(95)": 312.0}},
-                        "http_req_failed": {"values": {"rate": 0.0}},
-                        "rate_limited_429": {"values": {"count": 0}},
-                    }
-                },
+                "summary": {"metrics": mock_metrics},
             }
 
         if mode == "local":
@@ -266,7 +476,7 @@ class K6Runner(BaseRunner):
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
         try:
-            async with httpx.AsyncClient(timeout=float(timeout_seconds + 15)) as client:
+            async with httpx.AsyncClient(timeout=float(timeout_seconds + 20)) as client:
                 resp = await client.post(
                     f"{service_url.rstrip('/')}/run/k6",
                     json={"script_js": script_js, "timeout_seconds": timeout_seconds},

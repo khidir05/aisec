@@ -1162,3 +1162,453 @@ fn parse_burp_xml(
         buf.clear();
     }
 }
+
+fn default_get_method() -> String {
+    "GET".to_string()
+}
+
+fn default_inject_conc() -> usize {
+    12
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InjectTarget {
+    #[serde(default = "default_get_method")]
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub request_body: String,
+    #[serde(default)]
+    pub request_headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InjectFastRequest {
+    #[serde(default)]
+    pub allowed_scopes: Vec<String>,
+    #[serde(default)]
+    pub targets: Vec<InjectTarget>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    pub cookie: Option<String>,
+    #[serde(default = "default_inject_conc")]
+    pub concurrency: usize,
+    #[serde(default = "default_true")]
+    pub redact: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InjectFastResponse {
+    pub findings: Vec<Value>,
+    pub tested_targets: usize,
+    pub probes_sent: usize,
+    pub access_logs: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ProbeVector {
+    method: String,
+    url: String,
+    body: String,
+    content_type: String,
+    param_label: String,
+}
+
+fn build_vectors_for_payload(target: &InjectTarget, payload: &str) -> Vec<ProbeVector> {
+    let mut vectors: Vec<ProbeVector> = Vec::new();
+    let method = target.method.trim().to_uppercase();
+    let base_ct = target
+        .request_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+
+    if let Ok(parsed) = Url::parse(&target.url) {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        for idx in 0..pairs.len().min(8) {
+            let mut mutated_url = parsed.clone();
+            {
+                let mut qp = mutated_url.query_pairs_mut();
+                qp.clear();
+                for (j, (k, v)) in pairs.iter().enumerate() {
+                    if j == idx {
+                        qp.append_pair(k, &format!("{v}{payload}"));
+                    } else {
+                        qp.append_pair(k, v);
+                    }
+                }
+            }
+            vectors.push(ProbeVector {
+                method: method.clone(),
+                url: mutated_url.to_string(),
+                body: target.request_body.clone(),
+                content_type: base_ct.clone(),
+                param_label: format!("query:{}", pairs[idx].0),
+            });
+        }
+
+        let trimmed_body = target.request_body.trim();
+        if !trimmed_body.is_empty() && (trimmed_body.starts_with('{') || base_ct.to_lowercase().contains("json")) {
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed_body) {
+                let keys: Vec<String> = obj.keys().take(8).cloned().collect();
+                for k in keys {
+                    if matches!(obj.get(&k), Some(Value::String(_) | Value::Number(_) | Value::Bool(_))) {
+                        let mut cloned = obj.clone();
+                        let base_val = match obj.get(&k) {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(Value::Number(n)) => n.to_string(),
+                            Some(Value::Bool(b)) => b.to_string(),
+                            _ => String::new(),
+                        };
+                        cloned.insert(k.clone(), Value::String(format!("{base_val}{payload}")));
+                        vectors.push(ProbeVector {
+                            method: method.clone(),
+                            url: target.url.clone(),
+                            body: Value::Object(cloned).to_string(),
+                            content_type: "application/json".to_string(),
+                            param_label: format!("json:{k}"),
+                        });
+                    }
+                }
+            }
+        } else if !trimmed_body.is_empty() && trimmed_body.contains('=') {
+            let form_pairs: Vec<(String, String)> = trimmed_body
+                .split('&')
+                .filter_map(|part| {
+                    let mut sp = part.splitn(2, '=');
+                    let k = sp.next()?.trim().to_string();
+                    if k.is_empty() {
+                        return None;
+                    }
+                    let v = sp.next().unwrap_or("").to_string();
+                    Some((k, v))
+                })
+                .collect();
+            for idx in 0..form_pairs.len().min(8) {
+                let mut rebuilt: Vec<String> = Vec::with_capacity(form_pairs.len());
+                for (j, (k, v)) in form_pairs.iter().enumerate() {
+                    if j == idx {
+                        rebuilt.push(format!("{k}={v}{payload}"));
+                    } else {
+                        rebuilt.push(format!("{k}={v}"));
+                    }
+                }
+                vectors.push(ProbeVector {
+                    method: method.clone(),
+                    url: target.url.clone(),
+                    body: rebuilt.join("&"),
+                    content_type: "application/x-www-form-urlencoded".to_string(),
+                    param_label: format!("form:{}", form_pairs[idx].0),
+                });
+            }
+        }
+
+        // Fallback: numeric or ID path segment on GET/PUT/POST/PATCH/DELETE when no query/body vector found
+        if vectors.is_empty() {
+            let segs: Vec<String> = parsed
+                .path_segments()
+                .map(|it| it.filter(|s| !s.is_empty()).map(|s| s.to_string()).collect())
+                .unwrap_or_default();
+            if let Some((last_idx, last_seg)) = segs.iter().enumerate().rev().find(|(_, s)| {
+                s.chars().all(|c| c.is_ascii_digit())
+                    || (segs.len() >= 2 && s.len() <= 36 && !s.contains('.'))
+            }) {
+                let mut mutated_segs = segs.clone();
+                mutated_segs[last_idx] = format!("{last_seg}{payload}");
+                let mut mutated_url = parsed.clone();
+                mutated_url.set_path(&format!("/{}", mutated_segs.join("/")));
+                vectors.push(ProbeVector {
+                    method,
+                    url: mutated_url.to_string(),
+                    body: target.request_body.clone(),
+                    content_type: base_ct,
+                    param_label: format!("path_segment:{last_seg}"),
+                });
+            }
+        }
+    }
+
+    vectors
+}
+
+async fn send_inject_request(
+    client: &reqwest::Client,
+    method: &str,
+    url: &str,
+    body: &str,
+    content_type: &str,
+    shared_headers: &HeaderMap,
+    extra_headers: &HashMap<String, String>,
+) -> Result<(u16, String, u128), String> {
+    let req_method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut builder = client.request(req_method.clone(), url);
+
+    for (k, v) in shared_headers {
+        builder = builder.header(k, v);
+    }
+    for (k, v) in extra_headers {
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+            builder = builder.header(hn, hv);
+        }
+    }
+    if !body.is_empty() && req_method != reqwest::Method::GET && req_method != reqwest::Method::HEAD {
+        if !content_type.is_empty() {
+            builder = builder.header("content-type", content_type);
+        }
+        builder = builder.body(body.to_string());
+    }
+
+    let t0 = Instant::now();
+    let resp = builder.send().await.map_err(|e| e.to_string())?;
+    let latency = t0.elapsed().as_millis();
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    Ok((status, text, latency))
+}
+
+pub async fn run_inject_fast(req: InjectFastRequest) -> InjectFastResponse {
+    use zeroize::Zeroize;
+
+    let mut findings: Vec<Value> = Vec::new();
+    let mut access_logs: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut tested_targets = 0usize;
+    let mut probes_sent = 0usize;
+
+    let mut secrets: Vec<String> = req.headers.values().cloned().collect();
+    if let Some(c) = &req.cookie {
+        secrets.push(c.clone());
+    }
+
+    let mut shared_headers = HeaderMap::new();
+    for (k, v) in &req.headers {
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+            shared_headers.insert(hn, hv);
+        }
+    }
+    if let Some(cookie) = &req.cookie {
+        if let Ok(hv) = HeaderValue::from_str(cookie) {
+            shared_headers.insert(HeaderName::from_static("cookie"), hv);
+        }
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .redirect(Policy::none())
+        .danger_accept_invalid_certs(true)
+        .build()
+    else {
+        return InjectFastResponse {
+            findings,
+            tested_targets: 0,
+            probes_sent: 0,
+            access_logs,
+            errors: vec!["Failed to initialize Rust HTTP client for fast injection.".to_string()],
+        };
+    };
+
+    let shared_client = std::sync::Arc::new(client);
+    let shared_hdrs = std::sync::Arc::new(shared_headers);
+    let shared_secrets = std::sync::Arc::new(secrets);
+
+    let max_conc = req.concurrency.clamp(1, 20);
+    let scopes = req.allowed_scopes.clone();
+    let redact = req.redact;
+
+    let mut valid_targets: Vec<InjectTarget> = Vec::new();
+    for t in req.targets {
+        if is_url_in_scope(&t.url, &scopes) {
+            valid_targets.push(t);
+        }
+        if valid_targets.len() >= 100 {
+            break;
+        }
+    }
+
+    let mut join_set: JoinSet<(usize, Vec<Value>, Vec<String>, Vec<String>)> = JoinSet::new();
+    let mut next_idx = 0usize;
+
+    let spawn_next = |join_set: &mut JoinSet<_>, target: InjectTarget| {
+        let client = shared_client.clone();
+        let hdrs = shared_hdrs.clone();
+        let secs = shared_secrets.clone();
+        join_set.spawn(async move {
+            let mut t_findings: Vec<Value> = Vec::new();
+            let mut t_logs: Vec<String> = Vec::new();
+            let mut t_errs: Vec<String> = Vec::new();
+            let mut local_probes = 0usize;
+
+            let method = target.method.trim().to_uppercase();
+            let base_ct = target
+                .request_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+
+            let baseline = send_inject_request(
+                &client,
+                &method,
+                &target.url,
+                &target.request_body,
+                &base_ct,
+                &hdrs,
+                &target.request_headers,
+            )
+            .await;
+
+            let (base_status, base_len) = match baseline {
+                Ok((st, body, _)) => (st, body.len()),
+                Err(e) => {
+                    t_errs.push(format!("Baseline probe failed on {} {}: {e}", method, target.url));
+                    return (0, t_findings, t_logs, t_errs);
+                }
+            };
+
+            let vectors_quote = build_vectors_for_payload(&target, "'");
+            let vectors_dquote = build_vectors_for_payload(&target, "\"");
+            let vectors_true = build_vectors_for_payload(&target, "' OR '1'='1");
+            let vectors_false = build_vectors_for_payload(&target, "' AND '1'='2");
+
+            for idx in 0..vectors_quote.len() {
+                let vq = &vectors_quote[idx];
+                t_logs.push(format!("[INJECT] {} {} (vector={})", method, target.url, vq.param_label));
+
+                let mut detected_msg: Option<(String, String, String)> = None;
+
+                for (payload_label, vec_ref) in [("'", vq), ("\"", &vectors_dquote[idx])] {
+                    local_probes += 1;
+                    if let Ok((st, body, ms)) = send_inject_request(
+                        &client,
+                        &vec_ref.method,
+                        &vec_ref.url,
+                        &vec_ref.body,
+                        &vec_ref.content_type,
+                        &hdrs,
+                        &target.request_headers,
+                    )
+                    .await
+                    {
+                        if let Some(m) = sql_error_regex().find(&body) {
+                            detected_msg = Some((
+                                "CRITICAL".to_string(),
+                                format!("SQL Injection error signature ({}) on {}", m.as_str(), vq.param_label),
+                                format!("Payload {payload_label} returned HTTP {st} ({ms}ms) matching SQL error '{}'", m.as_str()),
+                            ));
+                            break;
+                        }
+                        if stack_trace_regex().is_match(&body) || (base_status < 500 && st >= 500) {
+                            detected_msg = Some((
+                                "HIGH".to_string(),
+                                format!("Server-side injection/error anomaly on {}", vq.param_label),
+                                format!("Payload {payload_label} caused HTTP {st} (baseline HTTP {base_status}) in {ms}ms"),
+                            ));
+                            break;
+                        }
+                    }
+                }
+
+                if detected_msg.is_none() {
+                    local_probes += 2;
+                    let r_true = send_inject_request(
+                        &client,
+                        &vectors_true[idx].method,
+                        &vectors_true[idx].url,
+                        &vectors_true[idx].body,
+                        &vectors_true[idx].content_type,
+                        &hdrs,
+                        &target.request_headers,
+                    )
+                    .await;
+                    let r_false = send_inject_request(
+                        &client,
+                        &vectors_false[idx].method,
+                        &vectors_false[idx].url,
+                        &vectors_false[idx].body,
+                        &vectors_false[idx].content_type,
+                        &hdrs,
+                        &target.request_headers,
+                    )
+                    .await;
+
+                    if let (Ok((st_t, body_t, _)), Ok((st_f, body_f, _))) = (r_true, r_false) {
+                        let len_diff = body_t.len().abs_diff(body_f.len());
+                        let threshold = (base_len / 5).max(80);
+                        if base_status < 500 && (st_t != st_f || len_diff > threshold) && !sql_error_regex().is_match(&body_f) {
+                            detected_msg = Some((
+                                "HIGH".to_string(),
+                                format!("Boolean-based injection differential on {}", vq.param_label),
+                                format!(
+                                    "True payload (' OR '1'='1) returned HTTP {st_t} ({} bytes) vs False payload (' AND '1'='2) HTTP {st_f} ({} bytes)",
+                                    body_t.len(),
+                                    body_f.len()
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                if let Some((sev, title, evidence_text)) = detected_msg {
+                    t_findings.push(json!({
+                        "source_tool": "rust-inject",
+                        "category": "SQL Injection",
+                        "severity": sev,
+                        "title": title,
+                        "endpoint": format!("{} {}", method, target.url),
+                        "parameter": vq.param_label,
+                        "description": maybe_redact(&format!("Rust concurrent injector observed injectable behavior on {} {} ({}).", method, target.url, vq.param_label), &secs, redact),
+                        "remediation": "Use parameterized queries / prepared statements for all query, JSON/form body, and path ID inputs.",
+                        "evidence": { "engine": "rust-inject", "detail": maybe_redact(&evidence_text, &secs, redact) },
+                        "raw_tool_output": maybe_redact(&evidence_text, &secs, redact),
+                    }));
+                }
+            }
+
+            (local_probes, t_findings, t_logs, t_errs)
+        });
+    };
+
+    let mut pending = std::collections::VecDeque::from(valid_targets);
+    tested_targets = pending.len();
+    while next_idx < max_conc {
+        if let Some(t) = pending.pop_front() {
+            spawn_next(&mut join_set, t);
+            next_idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((p_cnt, mut tf, mut tl, mut te)) = res {
+            probes_sent += p_cnt;
+            findings.append(&mut tf);
+            access_logs.append(&mut tl);
+            errors.append(&mut te);
+        }
+        if let Some(t) = pending.pop_front() {
+            spawn_next(&mut join_set, t);
+        }
+    }
+
+    // Drop/zeroize header copies after task completion
+    drop(shared_hdrs);
+    if let Ok(mut sec_vec) = std::sync::Arc::try_unwrap(shared_secrets) {
+        for s in &mut sec_vec {
+            s.zeroize();
+        }
+    }
+
+    InjectFastResponse {
+        findings,
+        tested_targets,
+        probes_sent,
+        access_logs,
+        errors,
+    }
+}

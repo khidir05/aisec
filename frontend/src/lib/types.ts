@@ -106,10 +106,25 @@ export interface TimingBreakdown {
   p95: number;
 }
 
+export interface LoadStepMetricItem {
+  step: number;
+  total_steps: number;
+  target_vus: number;
+  duration_seconds: number;
+  requests: number;
+  errors: number;
+  rps: number;
+  avg_latency_ms: number;
+  p95_latency_ms: number;
+  error_rate_percent: number;
+  status: string;
+}
+
 export interface PerformanceMetricItem {
   endpoint: string;
   vus: number;
   vus_max?: number;
+  k6_steps?: number;
   duration_seconds: number;
   total_requests: number;
   rps: number;
@@ -124,6 +139,11 @@ export interface PerformanceMetricItem {
   error_rate_percent: number;
   rate_limited_429_count: number;
   thresholds_passed: boolean;
+  max_safe_vus?: number | null;
+  breaking_point_step?: number | null;
+  breaking_point_vus?: number | null;
+  breaking_reason?: string | null;
+  step_breakdown?: LoadStepMetricItem[];
   timings?: Record<string, TimingBreakdown>;
 }
 

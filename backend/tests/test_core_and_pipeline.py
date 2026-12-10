@@ -62,7 +62,8 @@ def test_scope_guard_validation_and_clamping():
     assert not prefix_guard.is_url_in_scope("https://123.com.evil.com/phish")
 
     vus, dur = guard.clamp_k6_params(9999, 9999)
-    assert vus <= 50 and dur <= 60
+    assert vus <= 2000 and dur <= 600
+    assert guard.clamp_k6_steps(999) <= 50
     risk, level = guard.clamp_sqlmap_params(3, 5)
     assert risk == 1 and level == 1
 
@@ -1298,3 +1299,180 @@ def test_settings_redaction_toggle_affects_scan_and_repeater():
         server.server_close()
         if db_file.exists():
             db_file.unlink()
+
+
+@pytest.mark.asyncio
+async def test_k6_step_ramp_and_breaking_point_reporting(monkeypatch):
+    """Verify 1000 VUs / 20 steps calculation, Step 18 breaking-point detection, and report rendering."""
+    from app.ai.report_builder import ReportBuilder
+    from app.runners.k6_runner import K6Runner, build_k6_script, compute_k6_stages
+
+    stages = compute_k6_stages(max_vus=1000, duration_seconds=60, steps=20)
+    assert len(stages) == 20
+    assert stages[0]["target_vus"] == 50
+    assert stages[17]["target_vus"] == 900
+    assert stages[-1]["target_vus"] == 1000
+    assert sum(s["duration_seconds"] for s in stages) == 60
+
+    js = build_k6_script(["http://127.0.0.1:17430"], vus=1000, duration_seconds=60, steps=20)
+    assert "STEP_COUNT = 20" in js
+    assert "{ duration: '3s', target: 900 }" in js
+
+    mock_metrics = {
+        "http_reqs": {"values": {"count": 12000, "rate": 200.0}},
+        "iterations": {"values": {"count": 12000, "rate": 200.0}},
+        "http_req_duration": {"values": {"avg": 310.0, "p(95)": 2450.0}},
+        "http_req_failed": {"values": {"rate": 0.12}},
+        "rate_limited_429": {"values": {"count": 45}},
+        "vus_max": {"values": {"max": 1000}},
+    }
+    for st in stages:
+        i = st["step"]
+        if i < 18:
+            mock_metrics[f"step_{i}_reqs"] = {"values": {"count": st["target_vus"] * 2}}
+            mock_metrics[f"step_{i}_errors"] = {"values": {"count": 0}}
+            mock_metrics[f"step_{i}_failed"] = {"values": {"rate": 0.0}}
+            mock_metrics[f"step_{i}_duration"] = {"values": {"avg": 40.0 + i, "p(95)": 120.0 + i * 5}}
+        else:
+            errs = int(st["target_vus"] * 0.7)
+            mock_metrics[f"step_{i}_reqs"] = {"values": {"count": st["target_vus"] * 2}}
+            mock_metrics[f"step_{i}_errors"] = {"values": {"count": errs}}
+            mock_metrics[f"step_{i}_failed"] = {"values": {"rate": 0.35}}
+            mock_metrics[f"step_{i}_duration"] = {"values": {"avg": 900.0, "p(95)": 2600.0}}
+
+    runner = K6Runner(redactor=LogRedactor())
+
+    async def fake_execute(mode, service_url, runner_token, script_js, timeout_seconds, stages=None):
+        return {
+            "exit_code": 99,
+            "stdout": "thresholds failed at step 18",
+            "stderr": "",
+            "summary": {"metrics": mock_metrics},
+        }
+
+    monkeypatch.setattr(runner, "_execute", fake_execute)
+    guard = ScopeGuard(target_url="http://127.0.0.1:17430", authorization_confirmed=True)
+    res = await runner.run(
+        scope_guard=guard,
+        targets=[{"method": "GET", "url": "http://127.0.0.1:17430"}],
+        vus=1000,
+        duration_seconds=60,
+        steps=20,
+    )
+    assert len(res.metrics) == 1
+    m = res.metrics[0]
+    assert m["k6_steps"] == 20
+    assert m["breaking_point_step"] == 18
+    assert m["breaking_point_vus"] == 900
+    assert m["max_safe_vus"] == 850
+    assert len(m["step_breakdown"]) == 20
+    assert m["step_breakdown"][16]["status"] == "OK"
+    assert m["step_breakdown"][17]["status"] == "DOWN"
+    assert any("Step 18/20" in f["title"] and "900" in f["title"] for f in res.findings)
+
+    md = ReportBuilder._deterministic_fallback(
+        data={
+            "scan_id": "scan_k6_bp",
+            "target": "http://127.0.0.1:17430",
+            "generated_at": "2026-12-10T00:00:00Z",
+            "summary": {"performance_score": "degraded_under_load"},
+            "findings": res.findings,
+            "performance_metrics": res.metrics,
+        },
+        sections=["Executive Summary"],
+        lang="en",
+        ai_note="offline",
+    )
+    assert "Step 18/20 @ 900 VUs" in md
+    assert "Step-by-Step Load Ladder" in md
+
+
+@pytest.mark.asyncio
+async def test_logic_router_and_fast_inject_get_put_json():
+    """Verify Playwright-style GET/PUT JSON/query/path vectors are routed and probed concurrently."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+    from app.runners.base_runner import RunnerResult
+    from app.runners.sqlmap_runner import SqlmapRunner
+
+    class VulnApp(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/items":
+                q = parse_qs(parsed.query).get("id", [""])[0]
+                if "'" in q:
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"sqlite3.OperationalError: unrecognized token")
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"item":"ok"}')
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_PUT(self):  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/profile/7":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8", errors="ignore")
+                if "'" in raw:
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"You have an error in your SQL syntax near bio")
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"updated":true}')
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), VulnApp)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        base = f"http://127.0.0.1:{port}"
+        guard = ScopeGuard(target_url=base, authorization_confirmed=True)
+        router = LogicRouter(guard)
+        candidates = [
+            EndpointCandidate(method="GET", url=f"{base}/api/items?id=1", status_code=200),
+            EndpointCandidate(
+                method="PUT",
+                url=f"{base}/api/profile/7",
+                status_code=200,
+                request_headers={"Content-Type": "application/json"},
+                request_body='{"bio":"hello"}',
+            ),
+        ]
+        routed = router.classify_endpoints(candidates)
+        assert len(routed["sqlmap_targets"]) == 2
+        assert any(t.method == "PUT" for t in routed["sqlmap_targets"])
+
+        runner = SqlmapRunner(redactor=LogRedactor())
+        findings = await runner._run_python_fast_inject(
+            targets=[
+                {
+                    "method": ep.method,
+                    "url": ep.url,
+                    "request_body": ep.request_body,
+                    "request_headers": ep.request_headers,
+                }
+                for ep in routed["sqlmap_targets"]
+            ],
+            auth_headers=None,
+            cookie=None,
+            result=RunnerResult(source_tool="sqlmap"),
+        )
+        endpoints_hit = {f["endpoint"] for f in findings}
+        assert f"GET {base}/api/items?id=1" in endpoints_hit
+        assert f"PUT {base}/api/profile/7" in endpoints_hit
+    finally:
+        srv.shutdown()
+        srv.server_close()

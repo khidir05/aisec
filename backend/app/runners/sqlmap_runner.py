@@ -1,13 +1,16 @@
-"""sqlmap runner: executes bounded SQL injection checks on LogicRouter-selected data endpoints."""
+"""Hybrid Rust + Python SQL & Parameter Injection Runner covering GET, POST, PUT, PATCH, DELETE."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
@@ -19,6 +22,79 @@ from app.runners.base_runner import BaseRunner, LogSink, RunnerResult
 PARAM_RE = re.compile(r"Parameter:\s*([^\r\n]+)", re.IGNORECASE)
 TYPE_RE = re.compile(r"Type:\s*([^\r\n]+)", re.IGNORECASE)
 DBMS_RE = re.compile(r"back-end DBMS:\s*([^\r\n]+)", re.IGNORECASE)
+SQL_ERROR_RE = re.compile(
+    r"(you have an error in your sql syntax|sqlite3\.operationalerror|pg::syntaxerror|ora-\d{5}|unclosed quotation mark after the character string|sqlstate\[\w+\])",
+    re.IGNORECASE,
+)
+STACK_TRACE_RE = re.compile(
+    r"(traceback \(most recent call last\):|fatal error:.* on line \d+|exception in thread [\"']\w+[\"'])",
+    re.IGNORECASE,
+)
+
+
+def extract_local_inject_vectors(target: dict[str, Any], payload: str) -> list[dict[str, str]]:
+    """Build mutated HTTP vectors across query string, JSON body, form body, and numeric/ID path segments."""
+    vectors: list[dict[str, str]] = []
+    method = str(target.get("method", "GET")).upper()
+    url = str(target.get("url", ""))
+    body = str(target.get("request_body") or "")
+    req_headers = {str(k).lower(): str(v) for k, v in (target.get("request_headers") or {}).items()}
+    base_ct = req_headers.get("content-type", "")
+
+    parsed = urlparse(url)
+    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    for idx, (k, v) in enumerate(query_pairs[:8]):
+        mutated_pairs = [(pk, f"{pv}{payload}" if j == idx else pv) for j, (pk, pv) in enumerate(query_pairs)]
+        mutated_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", urlencode(mutated_pairs), ""))
+        vectors.append({"method": method, "url": mutated_url, "body": body, "content_type": base_ct, "param": f"query:{k}"})
+
+    stripped = body.strip()
+    if stripped and (stripped.startswith("{") or "json" in base_ct.lower()):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                for k, v in list(obj.items())[:8]:
+                    if isinstance(v, (str, int, float, bool)):
+                        mutated_obj = dict(obj)
+                        mutated_obj[k] = f"{v}{payload}"
+                        vectors.append(
+                            {
+                                "method": method,
+                                "url": url,
+                                "body": json.dumps(mutated_obj),
+                                "content_type": "application/json",
+                                "param": f"json:{k}",
+                            }
+                        )
+        except Exception:
+            pass
+    elif stripped and "=" in stripped:
+        form_pairs = parse_qsl(stripped, keep_blank_values=True)
+        for idx, (k, v) in enumerate(form_pairs[:8]):
+            mutated_form = [(fk, f"{fv}{payload}" if j == idx else fv) for j, (fk, fv) in enumerate(form_pairs)]
+            vectors.append(
+                {
+                    "method": method,
+                    "url": url,
+                    "body": urlencode(mutated_form),
+                    "content_type": "application/x-www-form-urlencoded",
+                    "param": f"form:{k}",
+                }
+            )
+
+    if not vectors:
+        segs = [s for s in parsed.path.split("/") if s]
+        for idx in range(len(segs) - 1, -1, -1):
+            seg = segs[idx]
+            if seg.isdigit() or (len(segs) >= 2 and len(seg) <= 36 and "." not in seg):
+                mutated_segs = list(segs)
+                mutated_segs[idx] = f"{seg}{payload}"
+                mutated_path = "/" + "/".join(mutated_segs)
+                mutated_url = urlunparse((parsed.scheme, parsed.netloc, mutated_path, "", parsed.query, ""))
+                vectors.append({"method": method, "url": mutated_url, "body": body, "content_type": base_ct, "param": f"path_segment:{seg}"})
+                break
+
+    return vectors
 
 
 class SqlmapRunner(BaseRunner):
@@ -40,23 +116,50 @@ class SqlmapRunner(BaseRunner):
         settings = get_settings()
         safe_risk, safe_level = scope_guard.clamp_sqlmap_params(risk, level)
 
-        if not targets:
-            await self.emit_log("INFO", "No GET-data / parameterized endpoints queued for sqlmap.")
+        in_scope_targets = [t for t in targets if scope_guard.is_url_in_scope(t.get("url", ""))]
+        if not in_scope_targets:
+            await self.emit_log("INFO", "No GET/POST/PUT/PATCH/DELETE injection candidates queued.")
             return result
 
-        for target in targets:
+        # Stage 1: Fast Concurrent Injection Engine (Rust /run/inject-fast in remote mode, async httpx in local mode)
+        fast_findings = await self._run_fast_inject_stage(
+            mode=settings.RUNNER_MODE,
+            service_url=settings.RUNNER_SERVICE_URL,
+            runner_token=settings.AISEC_RUNNER_TOKEN,
+            scope_guard=scope_guard,
+            targets=in_scope_targets,
+            auth_headers=auth_headers,
+            cookie=cookie,
+            result=result,
+        )
+        seen_findings: set[tuple[str, str | None]] = set()
+        for ff in fast_findings:
+            seen_findings.add((str(ff.get("endpoint", "")), ff.get("parameter")))
+            result.findings.append(self.redactor.redact_obj(ff))
+
+        # Prioritize targets flagged by Stage 1 first before deep sqlmap confirmation
+        flagged_endpoints = {str(ff.get("endpoint", "")) for ff in fast_findings}
+        ordered_targets = sorted(
+            in_scope_targets,
+            key=lambda t: (0 if f"{str(t.get('method', 'GET')).upper()} {t.get('url', '')}" in flagged_endpoints else 1),
+        )
+
+        # Stage 2: Deep sqlmap verification (supports GET, POST, PUT, PATCH, DELETE + JSON/form bodies)
+        for target in ordered_targets:
             url = target.get("url", "")
-            method = target.get("method", "GET").upper()
+            method = str(target.get("method", "GET")).upper()
             data = target.get("request_body") or None
-            if not scope_guard.is_url_in_scope(url):
-                continue
+            req_headers = dict(auth_headers or {})
+            for hk, hv in (target.get("request_headers") or {}).items():
+                if str(hk).lower() == "content-type" and hk not in req_headers:
+                    req_headers[str(hk)] = str(hv)
 
             await self.emit_log("INFO", f"Running sqlmap (risk={safe_risk}, level={safe_level}) on {method} {url}")
 
             payload = {
                 "target_url": url,
                 "method": method,
-                "headers": auth_headers or {},
+                "headers": req_headers,
                 "cookie": cookie,
                 "data": data,
                 "risk": safe_risk,
@@ -71,17 +174,200 @@ class SqlmapRunner(BaseRunner):
             result.raw_output += f"\n--- {method} {url} ---\n{stdout}"
 
             if stderr and exec_out.get("exit_code", 0) != 0:
-                result.errors.append(f"sqlmap ({url}): {stderr[:300]}")
-                await self.emit_log("WARN", f"sqlmap warning on {url}: {stderr[:200]}")
+                result.errors.append(f"sqlmap ({method} {url}): {stderr[:300]}")
+                await self.emit_log("WARN", f"sqlmap warning on {method} {url}: {stderr[:200]}")
 
             parsed_findings = self._parse_sqlmap_output(url, method, stdout)
             if parsed_findings:
-                await self.emit_log("WARN", f"sqlmap detected {len(parsed_findings)} SQL injection issue(s) on {url}")
-                result.findings.extend(parsed_findings)
+                await self.emit_log("WARN", f"sqlmap confirmed {len(parsed_findings)} SQL injection issue(s) on {method} {url}")
+                for pf in parsed_findings:
+                    dedup_k = (str(pf.get("endpoint", "")), pf.get("parameter"))
+                    if dedup_k not in seen_findings:
+                        seen_findings.add(dedup_k)
+                        result.findings.append(pf)
             else:
-                await self.emit_log("INFO", f"sqlmap finished on {url}: no SQL injection identified.")
+                await self.emit_log("INFO", f"sqlmap finished on {method} {url}: no SQL injection identified.")
 
         return result
+
+    async def _run_fast_inject_stage(
+        self,
+        mode: str,
+        service_url: str,
+        runner_token: str,
+        scope_guard: ScopeGuard,
+        targets: list[dict[str, Any]],
+        auth_headers: dict[str, str] | None,
+        cookie: str | None,
+        result: RunnerResult,
+    ) -> list[dict[str, Any]]:
+        if mode == "mock":
+            for t in targets[:10]:
+                await self.emit_log("INFO", f"[INJECT] {str(t.get('method', 'GET')).upper()} {t.get('url', '')} (mock fast-inject check)")
+            return []
+
+        if mode == "remote":
+            try:
+                async with httpx.AsyncClient(timeout=90.0) as client:
+                    resp = await client.post(
+                        f"{service_url.rstrip('/')}/run/inject-fast",
+                        json={
+                            "allowed_scopes": scope_guard.allowed_scopes,
+                            "targets": [
+                                {
+                                    "method": str(t.get("method", "GET")).upper(),
+                                    "url": t.get("url", ""),
+                                    "request_body": str(t.get("request_body") or ""),
+                                    "request_headers": {str(k): str(v) for k, v in (t.get("request_headers") or {}).items()},
+                                }
+                                for t in targets
+                            ],
+                            "headers": auth_headers or {},
+                            "cookie": cookie,
+                            "concurrency": 12,
+                            "redact": self.redactor.enabled,
+                        },
+                        headers={"X-Runner-Token": runner_token},
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    for log_line in (data.get("access_logs") or [])[:80]:
+                        await self.emit_log("INFO", log_line)
+                    for err in data.get("errors") or []:
+                        result.errors.append(self.redactor.redact_text(str(err)))
+                    findings = list(data.get("findings") or [])
+                    await self.emit_log(
+                        "WARN" if findings else "INFO",
+                        f"Rust fast injection probed {data.get('tested_targets', 0)} target(s) ({data.get('probes_sent', 0)} probes, {len(findings)} finding(s)).",
+                    )
+                    return findings
+            except Exception as exc:
+                await self.emit_log("WARN", f"Rust /run/inject-fast unavailable ({exc}); falling back to async Python fast injector.")
+
+        return await self._run_python_fast_inject(targets, auth_headers, cookie, result)
+
+    async def _run_python_fast_inject(
+        self,
+        targets: list[dict[str, Any]],
+        auth_headers: dict[str, str] | None,
+        cookie: str | None,
+        result: RunnerResult,
+    ) -> list[dict[str, Any]]:
+        findings: list[dict[str, Any]] = []
+        headers = dict(auth_headers or {})
+        if cookie and "Cookie" not in headers and "cookie" not in headers:
+            headers["Cookie"] = cookie
+
+        sem = asyncio.Semaphore(8)
+
+        async def probe_target(client: httpx.AsyncClient, t: dict[str, Any]) -> None:
+            method = str(t.get("method", "GET")).upper()
+            url = str(t.get("url", ""))
+            body = str(t.get("request_body") or "")
+            t_headers = dict(headers)
+            for hk, hv in (t.get("request_headers") or {}).items():
+                if str(hk).lower() not in {k.lower() for k in t_headers}:
+                    t_headers[str(hk)] = str(hv)
+
+            async with sem:
+                try:
+                    base_resp = await client.request(
+                        method,
+                        url,
+                        content=body.encode("utf-8") if body and method != "GET" else None,
+                        headers=t_headers,
+                    )
+                    base_status = base_resp.status_code
+                    base_len = len(base_resp.text or "")
+                except Exception as exc:
+                    result.errors.append(f"Fast inject baseline failed on {method} {url}: {exc}")
+                    return
+
+                v_q = extract_local_inject_vectors(t, "'")
+                v_dq = extract_local_inject_vectors(t, '"')
+                v_true = extract_local_inject_vectors(t, "' OR '1'='1")
+                v_false = extract_local_inject_vectors(t, "' AND '1'='2")
+
+                for idx, vq in enumerate(v_q):
+                    param_label = vq["param"]
+                    await self.emit_log("INFO", f"[INJECT] {method} {url} (vector={param_label})")
+                    detected: tuple[str, str, str] | None = None
+
+                    for p_lbl, vec in [("'", vq), ('"', v_dq[idx])]:
+                        try:
+                            vh = dict(t_headers)
+                            if vec["content_type"]:
+                                vh["Content-Type"] = vec["content_type"]
+                            pr = await client.request(
+                                vec["method"],
+                                vec["url"],
+                                content=vec["body"].encode("utf-8") if vec["body"] and vec["method"] != "GET" else None,
+                                headers=vh,
+                            )
+                            txt = pr.text or ""
+                            m_sql = SQL_ERROR_RE.search(txt)
+                            if m_sql:
+                                detected = (
+                                    "CRITICAL",
+                                    f"SQL Injection error signature ({m_sql.group(1)}) on {param_label}",
+                                    f"Payload {p_lbl} returned HTTP {pr.status_code} matching SQL error '{m_sql.group(1)}'",
+                                )
+                                break
+                            if STACK_TRACE_RE.search(txt) or (base_status < 500 and pr.status_code >= 500):
+                                detected = (
+                                    "HIGH",
+                                    f"Server-side injection/error anomaly on {param_label}",
+                                    f"Payload {p_lbl} caused HTTP {pr.status_code} (baseline HTTP {base_status})",
+                                )
+                                break
+                        except Exception:
+                            pass
+
+                    if detected is None:
+                        try:
+                            vt, vf = v_true[idx], v_false[idx]
+                            ht = dict(t_headers)
+                            hf = dict(t_headers)
+                            if vt["content_type"]:
+                                ht["Content-Type"] = vt["content_type"]
+                            if vf["content_type"]:
+                                hf["Content-Type"] = vf["content_type"]
+                            rt, rf = await asyncio.gather(
+                                client.request(vt["method"], vt["url"], content=vt["body"].encode("utf-8") if vt["body"] and vt["method"] != "GET" else None, headers=ht),
+                                client.request(vf["method"], vf["url"], content=vf["body"].encode("utf-8") if vf["body"] and vf["method"] != "GET" else None, headers=hf),
+                            )
+                            len_diff = abs(len(rt.text or "") - len(rf.text or ""))
+                            if base_status < 500 and (rt.status_code != rf.status_code or len_diff > max(80, base_len // 5)):
+                                detected = (
+                                    "HIGH",
+                                    f"Boolean-based injection differential on {param_label}",
+                                    f"True payload returned HTTP {rt.status_code} ({len(rt.text or '')}B) vs False payload HTTP {rf.status_code} ({len(rf.text or '')}B)",
+                                )
+                        except Exception:
+                            pass
+
+                    if detected:
+                        sev, title, detail = detected
+                        await self.emit_log("WARN", f"[INJECT] {sev} on {method} {url} ({param_label}): {title}")
+                        findings.append(
+                            {
+                                "source_tool": "rust-inject",
+                                "category": "SQL Injection",
+                                "severity": sev,
+                                "title": title,
+                                "endpoint": f"{method} {url}",
+                                "parameter": param_label,
+                                "description": f"Concurrent injector detected injectable behavior on {method} {url} ({param_label}).",
+                                "remediation": "Use parameterized queries / prepared statements for all query, JSON/form body, and path ID inputs.",
+                                "evidence": {"engine": "async-fast-inject", "detail": detail},
+                                "raw_tool_output": detail,
+                            }
+                        )
+
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+            await asyncio.gather(*(probe_target(client, t) for t in targets[:40]))
+
+        return findings
 
     async def _execute(self, mode: str, service_url: str, runner_token: str, payload: dict[str, Any]) -> dict[str, Any]:
         if mode == "mock":
@@ -103,6 +389,17 @@ class SqlmapRunner(BaseRunner):
                     "--output-dir",
                     str(tmp_dir),
                 ]
+                method = str(payload.get("method", "GET")).upper()
+                if method != "GET":
+                    cmd.extend(["--method", method])
+                if payload.get("data"):
+                    cmd.extend(["--data", str(payload["data"])])
+                if payload.get("cookie"):
+                    cmd.extend(["--cookie", str(payload["cookie"])])
+                for hk, hv in (payload.get("headers") or {}).items():
+                    if str(hk).lower() != "cookie":
+                        cmd.extend(["--header", f"{hk}: {hv}"])
+
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=payload["timeout_seconds"], check=False)
                 return {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
             except FileNotFoundError:

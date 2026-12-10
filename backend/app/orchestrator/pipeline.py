@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import datetime, timezone
 from typing import Any
@@ -72,6 +73,52 @@ async def _append_log(scan_id: str, phase: str, level: str, source: str, message
     )
 
 
+class BufferedLogSink:
+    """Streams access logs over WebSocket immediately and batches SQLite writes without blocking crawlers."""
+
+    def __init__(self, scan_id: str, phase: str, redactor: LogRedactor) -> None:
+        self.scan_id = scan_id
+        self.phase = phase
+        self.redactor = redactor
+        self._pending: list[tuple[str, str, str, str]] = []
+        self._flush_lock = asyncio.Lock()
+
+    async def __call__(self, level: str, source: str, msg: str) -> None:
+        safe_msg = self.redactor.redact_text(msg)
+        self._pending.append((self.phase, level, source, safe_msg))
+        await event_hub.publish(
+            self.scan_id,
+            {
+                "type": "log",
+                "phase": self.phase,
+                "level": level,
+                "source": source,
+                "message": safe_msg,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        if len(self._pending) >= 20:
+            await self.flush()
+
+    async def flush(self) -> None:
+        if not self._pending:
+            return
+        async with self._flush_lock:
+            if not self._pending:
+                return
+            batch = self._pending[:]
+            self._pending.clear()
+            factory = get_session_factory()
+            async with factory() as db:
+                db.add_all(
+                    [
+                        ScanLog(scan_id=self.scan_id, phase=ph, level=lv, source=src, message=msg)
+                        for ph, lv, src, msg in batch
+                    ]
+                )
+                await db.commit()
+
+
 async def run_phase_1(scan_id: str) -> None:
     factory = get_session_factory()
     redactor = LogRedactor()
@@ -98,11 +145,9 @@ async def run_phase_1(scan_id: str) -> None:
     await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.PROCESS_TESTING_PHASE_1.value})
     await _append_log(scan_id, ScanState.PROCESS_TESTING_PHASE_1.value, "INFO", "orchestrator", f"Phase 1 started for {target_url}", redactor)
 
+    log_sink = BufferedLogSink(scan_id, ScanState.PROCESS_TESTING_PHASE_1.value, redactor)
     try:
         scope_guard = ScopeGuard(target_url=target_url, allowed_scopes=allowed_scopes, authorization_confirmed=True)
-
-        async def log_sink(level: str, source: str, msg: str) -> None:
-            await _append_log(scan_id, ScanState.PROCESS_TESTING_PHASE_1.value, level, source, msg, redactor)
 
         raw_endpoints: list[dict[str, Any]] = []
         raw_findings: list[dict[str, Any]] = []
@@ -164,7 +209,12 @@ async def run_phase_1(scan_id: str) -> None:
         )
 
         sqlmap_targets = [
-            {"method": ep.method, "url": ep.url, "request_body": ep.request_body}
+            {
+                "method": ep.method,
+                "url": ep.url,
+                "request_body": ep.request_body,
+                "request_headers": ep.request_headers,
+            }
             for ep in routing["sqlmap_targets"]
         ]
         k6_targets = [
@@ -185,6 +235,7 @@ async def run_phase_1(scan_id: str) -> None:
             redactor,
         )
 
+        await log_sink.flush()
         needs_key = bool(routing["needs_crucial_key"]) and not bool(reuse_cred_id)
 
         async with factory() as db:
@@ -236,6 +287,8 @@ async def run_phase_1(scan_id: str) -> None:
                 await db.commit()
         await _append_log(scan_id, ScanState.FAILED.value, "ERROR", "orchestrator", f"Phase 1 failed: {err_text}", redactor)
         await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.FAILED.value, "error": err_text})
+    finally:
+        await log_sink.flush()
 
 
 async def run_phase_2(scan_id: str) -> None:
@@ -262,6 +315,7 @@ async def run_phase_2(scan_id: str) -> None:
     creds: dict[str, Any] | None = None
     ephemeral_wiped = False
     final_phase = ScanState.SHOW_REPORTING.value
+    log_sink = BufferedLogSink(scan_id, ScanState.PROCESS_TESTING_CONTINUE.value, redactor)
     try:
         if secret_mode == "EPHEMERAL":
             creds = await ephemeral_store.get(scan_id)
@@ -367,9 +421,6 @@ async def run_phase_2(scan_id: str) -> None:
             redactor,
         )
 
-        async def log_sink(level: str, source: str, msg: str) -> None:
-            await _append_log(scan_id, ScanState.PROCESS_TESTING_CONTINUE.value, level, source, msg, redactor)
-
         all_findings: list[dict[str, Any]] = list(phase1_ctx.get("raw_findings") or [])
         all_endpoints: list[dict[str, Any]] = list(phase1_ctx.get("raw_endpoints") or [])
         all_errors: list[str] = list(phase1_ctx.get("errors") or [])
@@ -433,7 +484,12 @@ async def run_phase_2(scan_id: str) -> None:
             ep["tags"] = cand.tags
 
         sqlmap_targets = [
-            {"method": ep.method, "url": ep.url, "request_body": ep.request_body}
+            {
+                "method": ep.method,
+                "url": ep.url,
+                "request_body": ep.request_body,
+                "request_headers": ep.request_headers,
+            }
             for ep in p2_routing["sqlmap_targets"]
         ]
         k6_targets = [
@@ -477,11 +533,13 @@ async def run_phase_2(scan_id: str) -> None:
                 vus=int(scan_cfg.get("k6_vus", 15)),
                 duration_seconds=int(scan_cfg.get("k6_duration_seconds", 15)),
                 auth_headers=auth_headers,
+                steps=int(scan_cfg.get("k6_steps", 5)),
             )
             all_findings.extend(k6_res.findings)
             all_metrics.extend(k6_res.metrics)
             all_errors.extend(k6_res.errors)
 
+        await log_sink.flush()
         normalizer = ReportNormalizer(redactor=redactor)
         unified = normalizer.build_unified_report(
             scan_id=scan_id,
@@ -572,6 +630,7 @@ async def run_phase_2(scan_id: str) -> None:
         await _append_log(scan_id, ScanState.FAILED.value, "ERROR", "orchestrator", f"Phase 2 failed: {err_text}", redactor)
         await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.FAILED.value, "error": err_text})
     finally:
+        await log_sink.flush()
         # Strict Ephemeral wipe guarantee regardless of outcome
         if secret_mode == "EPHEMERAL":
             if not ephemeral_wiped:

@@ -46,8 +46,14 @@ class ZapRunner(BaseRunner):
         return resp.json()
 
     async def _is_zap_available(self, client: httpx.AsyncClient) -> bool:
+        settings = get_settings()
+        if settings.ENVIRONMENT == "test" and "zap:" in self.base_url:
+            return False
         try:
-            data = await self._zap_get(client, "/JSON/core/view/version/")
+            query = {"apikey": self.api_key} if self.api_key else {}
+            resp = await client.get(f"{self.base_url}/JSON/core/view/version/", params=query, timeout=1.5)
+            resp.raise_for_status()
+            data = resp.json()
             return "version" in data
         except Exception:
             return False

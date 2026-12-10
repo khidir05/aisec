@@ -17,7 +17,9 @@ use tempfile::TempDir;
 use tokio::{net::TcpListener, process::Command, time::timeout};
 use zeroize::Zeroize;
 
-use crate::scanner::{parse_traffic, run_discover, DiscoverRequest, ParseTrafficRequest};
+use crate::scanner::{
+    parse_traffic, run_discover, run_inject_fast, DiscoverRequest, InjectFastRequest, ParseTrafficRequest,
+};
 use crate::security::redact_text;
 
 #[derive(Clone)]
@@ -116,7 +118,7 @@ async fn run_k6(
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    let max_wait = req.timeout_seconds.min(cfg.max_k6_duration + 30).clamp(5, 300);
+    let max_wait = req.timeout_seconds.min(cfg.max_k6_duration + 60).clamp(5, 720);
     let mut cmd = Command::new("k6");
     cmd.arg("run")
         .arg("--no-color")
@@ -287,6 +289,16 @@ async fn parse_traffic_endpoint(
     Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
 }
 
+async fn inject_fast_endpoint(
+    State(cfg): State<Arc<AppConfig>>,
+    headers: HeaderMap,
+    Json(req): Json<InjectFastRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    verify_token(&headers, &cfg.runner_token)?;
+    let res = run_inject_fast(req).await;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
 #[tokio::main]
 async fn main() {
     let cfg = Arc::new(AppConfig {
@@ -294,7 +306,7 @@ async fn main() {
         max_k6_duration: env::var("AISEC_MAX_K6_DURATION_SECONDS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(60),
+            .unwrap_or(600),
         max_sqlmap_risk: env::var("AISEC_MAX_SQLMAP_RISK")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -309,6 +321,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/run/k6", post(run_k6))
         .route("/run/sqlmap", post(run_sqlmap))
+        .route("/run/inject-fast", post(inject_fast_endpoint))
         .route("/run/discover", post(discover_endpoint))
         .route("/parse/traffic", post(parse_traffic_endpoint))
         .with_state(cfg);

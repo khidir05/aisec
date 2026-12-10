@@ -65,8 +65,9 @@ class ScanParametersSchema(BaseModel):
     crawl_concurrency: int = Field(default=8, ge=1, le=20)
     sqlmap_max_targets: int = Field(default=50, ge=1, le=200)
     rate_limit_rps: int = Field(default=10, ge=1, le=100)
-    k6_vus: int = Field(default=15, ge=1, le=100)
-    k6_duration_seconds: int = Field(default=15, ge=5, le=120)
+    k6_vus: int = Field(default=15, ge=1, le=2000)
+    k6_steps: int = Field(default=5, ge=1, le=50)
+    k6_duration_seconds: int = Field(default=15, ge=5, le=600)
     sqlmap_risk: int = Field(default=1, ge=1, le=3)
     sqlmap_level: int = Field(default=1, ge=1, le=5)
     burp_import_har: str | None = None
@@ -140,10 +141,25 @@ class TimingBreakdownSchema(BaseModel):
     p95: float = 0.0
 
 
+class LoadStepMetricSchema(BaseModel):
+    step: int
+    total_steps: int
+    target_vus: int
+    duration_seconds: int
+    requests: int = 0
+    errors: int = 0
+    rps: float = 0.0
+    avg_latency_ms: float = 0.0
+    p95_latency_ms: float = 0.0
+    error_rate_percent: float = 0.0
+    status: str = "OK"
+
+
 class PerformanceMetricSchema(BaseModel):
     endpoint: str
     vus: int
     vus_max: int = 0
+    k6_steps: int = 1
     duration_seconds: int
     total_requests: int
     rps: float
@@ -158,6 +174,11 @@ class PerformanceMetricSchema(BaseModel):
     error_rate_percent: float
     rate_limited_429_count: int = 0
     thresholds_passed: bool = True
+    max_safe_vus: int | None = None
+    breaking_point_step: int | None = None
+    breaking_point_vus: int | None = None
+    breaking_reason: str | None = None
+    step_breakdown: list[LoadStepMetricSchema] = Field(default_factory=list)
     timings: dict[str, TimingBreakdownSchema] = Field(default_factory=dict)
 
 

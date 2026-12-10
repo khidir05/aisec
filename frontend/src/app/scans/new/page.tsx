@@ -28,6 +28,7 @@ export default function NewScanPage() {
   const [enableSqlmap, setEnableSqlmap] = useState(true);
   const [enableK6, setEnableK6] = useState(true);
   const [k6Vus, setK6Vus] = useState(15);
+  const [k6Steps, setK6Steps] = useState(5);
   const [k6Duration, setK6Duration] = useState(15);
   const [sqlmapRisk, setSqlmapRisk] = useState(1);
   const [sqlmapLevel, setSqlmapLevel] = useState(1);
@@ -104,6 +105,7 @@ export default function NewScanPage() {
           enable_sqlmap: enableSqlmap,
           enable_k6: enableK6,
           k6_vus: k6Vus,
+          k6_steps: k6Steps,
           k6_duration_seconds: k6Duration,
           sqlmap_risk: sqlmapRisk,
           sqlmap_level: sqlmapLevel,
@@ -209,59 +211,77 @@ export default function NewScanPage() {
           </label>
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={enableSqlmap} onChange={(e) => setEnableSqlmap(e.target.checked)} />
-            SQL Probe (GET data)
+            SQL &amp; Fast Injection (GET/POST/PUT/PATCH/DELETE)
           </label>
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={enableK6} onChange={(e) => setEnableK6(e.target.checked)} />
-            Load & Stress Test
+            Load &amp; Step-Ramp Test (k6)
           </label>
         </div>
 
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-          <label className="block text-xs font-medium">
-            Virtual Users (VUs)
-            <input
-              type="number"
-              min={1}
-              max={100}
-              value={k6Vus}
-              onChange={(e) => setK6Vus(Number(e.target.value))}
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-            />
-          </label>
-          <label className="block text-xs font-medium">
-            Load Duration (sec)
-            <input
-              type="number"
-              min={5}
-              max={120}
-              value={k6Duration}
-              onChange={(e) => setK6Duration(Number(e.target.value))}
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-            />
-          </label>
-          <label className="block text-xs font-medium">
-            Probe Risk (1-3)
-            <input
-              type="number"
-              min={1}
-              max={3}
-              value={sqlmapRisk}
-              onChange={(e) => setSqlmapRisk(Number(e.target.value))}
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-            />
-          </label>
-          <label className="block text-xs font-medium">
-            Probe Depth Level (1-5)
-            <input
-              type="number"
-              min={1}
-              max={5}
-              value={sqlmapLevel}
-              onChange={(e) => setSqlmapLevel(Number(e.target.value))}
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-            />
-          </label>
+        <div className="space-y-2">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+            <label className="block text-xs font-medium">
+              Max Concurrent Users (VUs)
+              <input
+                type="number"
+                min={1}
+                max={2000}
+                value={k6Vus}
+                onChange={(e) => setK6Vus(Math.max(1, Math.min(2000, Number(e.target.value) || 1)))}
+                className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+              />
+            </label>
+            <label className="block text-xs font-medium">
+              Ramp Steps (Stages to Max)
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={k6Steps}
+                onChange={(e) => setK6Steps(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+              />
+            </label>
+            <label className="block text-xs font-medium">
+              Total Load Duration (sec)
+              <input
+                type="number"
+                min={5}
+                max={600}
+                value={k6Duration}
+                onChange={(e) => setK6Duration(Math.max(5, Math.min(600, Number(e.target.value) || 5)))}
+                className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+              />
+            </label>
+            <label className="block text-xs font-medium">
+              Probe Risk (1-3)
+              <input
+                type="number"
+                min={1}
+                max={3}
+                value={sqlmapRisk}
+                onChange={(e) => setSqlmapRisk(Number(e.target.value))}
+                className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+              />
+            </label>
+            <label className="block text-xs font-medium">
+              Probe Depth Level (1-5)
+              <input
+                type="number"
+                min={1}
+                max={5}
+                value={sqlmapLevel}
+                onChange={(e) => setSqlmapLevel(Number(e.target.value))}
+                className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+              />
+            </label>
+          </div>
+          {enableK6 && (
+            <p className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
+              Load step plan: {k6Vus} max concurrent users reached in {k6Steps} step(s) (+{Math.max(1, Math.round(k6Vus / Math.max(1, k6Steps)))} VUs/step, ~{Math.max(1, Math.round(Math.max(k6Steps, k6Duration) / Math.max(1, k6Steps)))}s/step).
+            </p>
+          )}
         </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

@@ -24,6 +24,7 @@ const TOOL_LABEL: Record<string, string> = {
   zap: "Web Scanner",
   playwright: "Browser Explorer",
   sqlmap: "SQL Probe",
+  "rust-inject": "Rust Fast Injector",
   burp: "Traffic Import",
   k6: "Load Engine",
   "rust-discover": "Fast Crawler",
@@ -48,9 +49,9 @@ function formatMs(ms: number): string {
   return `${ms.toFixed(2)}ms`;
 }
 
-const ACCESS_TAG_RE = /^(\[(?:HTTP|PAGE|DOCUMENT|XHR|FETCH|CLICK|HOVER|FORM|SCRIPT|PROBE|LOAD|REDIRECT|CRAWL)\])\s*(.*)$/;
+const ACCESS_TAG_RE = /^(\[(?:HTTP|PAGE|DOCUMENT|XHR|FETCH|CLICK|HOVER|FORM|SCRIPT|PROBE|LOAD|REDIRECT|CRAWL|INJECT)\])\s*(.*)$/;
 
-function formatLogTime(ts?: string): string {
+function formatLogTime(ts?: string | null): string {
   if (!ts) return "--:--:--";
   const dt = new Date(ts);
   if (Number.isNaN(dt.getTime())) return "--:--:--";
@@ -305,6 +306,7 @@ export function DevToolsViewer({ scanId, scanState, isRunning = false, report, l
                   <option value="zap">Web Scanner</option>
                   <option value="playwright">Browser Explorer</option>
                   <option value="sqlmap">SQL Probe</option>
+                  <option value="rust-inject">Rust Fast Injector</option>
                   <option value="burp">Traffic Import</option>
                   <option value="k6">Load Engine</option>
                   <option value="rust-discover">Fast Crawler</option>
@@ -668,11 +670,23 @@ export function DevToolsViewer({ scanId, scanState, isRunning = false, report, l
                     </div>
 
                     {/* Top Execution Summary Grid */}
-                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6 font-mono text-xs">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5 font-mono text-xs">
                       <div>
-                        <div className="text-[11px] text-slate-500">vus / vus_max</div>
+                        <div className="text-[11px] text-slate-500">max_vus / steps</div>
                         <div className="font-bold">
-                          {m.vus} / {m.vus_max || m.vus}
+                          {m.vus} VUs / {m.k6_steps || 1} step(s)
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">max_safe_vus</div>
+                        <div className="font-bold text-emerald-700 dark:text-emerald-300">
+                          {m.max_safe_vus ?? m.vus} VUs
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">breaking_point</div>
+                        <div className={`font-bold ${m.breaking_point_step ? "text-red-700 dark:text-red-300" : "text-slate-700 dark:text-slate-300"}`}>
+                          {m.breaking_point_step ? `Step ${m.breaking_point_step}/${m.k6_steps || 1} (${m.breaking_point_vus} VUs)` : "None (Stable)"}
                         </div>
                       </div>
                       <div>
@@ -712,6 +726,66 @@ export function DevToolsViewer({ scanId, scanState, isRunning = false, report, l
                         <div className="font-bold">{m.rate_limited_429_count}</div>
                       </div>
                     </div>
+
+                    {m.breaking_point_step && m.breaking_reason && (
+                      <div className="rounded border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200">
+                        <span className="font-bold">Breaking Point Detected at Step {m.breaking_point_step}/{m.k6_steps || 1}:</span>{" "}
+                        {m.breaking_reason}
+                      </div>
+                    )}
+
+                    {/* Step-by-Step Load Ladder Table */}
+                    {m.step_breakdown && m.step_breakdown.length > 0 && (
+                      <div className="overflow-x-auto rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                        <div className="border-b border-slate-200 dark:border-slate-800 px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                          Step-by-Step Load Ladder
+                        </div>
+                        <table className="w-full text-left font-mono text-xs">
+                          <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800/70 text-[11px] text-slate-600 dark:text-slate-300">
+                            <tr>
+                              <th className="px-3 py-2">step</th>
+                              <th className="px-3 py-2">target_vus</th>
+                              <th className="px-3 py-2">duration</th>
+                              <th className="px-3 py-2">requests</th>
+                              <th className="px-3 py-2">rps</th>
+                              <th className="px-3 py-2">avg</th>
+                              <th className="px-3 py-2">p95</th>
+                              <th className="px-3 py-2">error_%</th>
+                              <th className="px-3 py-2">status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                            {m.step_breakdown.map((st) => (
+                              <tr key={st.step}>
+                                <td className="px-3 py-1.5 font-semibold">
+                                  {st.step}/{st.total_steps}
+                                </td>
+                                <td className="px-3 py-1.5">{st.target_vus}</td>
+                                <td className="px-3 py-1.5">{st.duration_seconds}s</td>
+                                <td className="px-3 py-1.5">{st.requests}</td>
+                                <td className="px-3 py-1.5">{st.rps}/s</td>
+                                <td className="px-3 py-1.5">{formatMs(st.avg_latency_ms)}</td>
+                                <td className="px-3 py-1.5">{formatMs(st.p95_latency_ms)}</td>
+                                <td className="px-3 py-1.5">{st.error_rate_percent}%</td>
+                                <td className="px-3 py-1.5">
+                                  <span
+                                    className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                                      st.status === "DOWN"
+                                        ? "bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-200"
+                                        : st.status === "DEGRADED"
+                                        ? "bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-200"
+                                        : "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200"
+                                    }`}
+                                  >
+                                    {st.status}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
 
                     {/* Detailed Timing Breakdown Table */}
                     {m.timings && Object.keys(m.timings).length > 0 && (

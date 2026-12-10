@@ -57,8 +57,8 @@ services:
     container_name: aisec-runners
     environment:
       AISEC_RUNNER_TOKEN: ${AISEC_RUNNER_TOKEN:-aisec_internal_runner_token_change_me}
-      AISEC_MAX_K6_VUS: ${AISEC_MAX_K6_VUS:-50}
-      AISEC_MAX_K6_DURATION_SECONDS: ${AISEC_MAX_K6_DURATION_SECONDS:-60}
+      AISEC_MAX_K6_VUS: ${AISEC_MAX_K6_VUS:-2000}
+      AISEC_MAX_K6_DURATION_SECONDS: ${AISEC_MAX_K6_DURATION_SECONDS:-600}
       AISEC_MAX_SQLMAP_RISK: ${AISEC_MAX_SQLMAP_RISK:-1}
       AISEC_MAX_SQLMAP_LEVEL: ${AISEC_MAX_SQLMAP_LEVEL:-1}
     extra_hosts:

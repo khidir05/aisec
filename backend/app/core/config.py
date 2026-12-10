@@ -24,8 +24,8 @@ class Settings(BaseSettings):
 
     # Scope & Safety Guardrails
     AISEC_ALLOW_PRIVATE_TARGETS: bool = True
-    AISEC_MAX_K6_VUS: int = 50
-    AISEC_MAX_K6_DURATION_SECONDS: int = 60
+    AISEC_MAX_K6_VUS: int = 2000
+    AISEC_MAX_K6_DURATION_SECONDS: int = 600
     AISEC_MAX_SQLMAP_RISK: int = 1
     AISEC_MAX_SQLMAP_LEVEL: int = 1
 

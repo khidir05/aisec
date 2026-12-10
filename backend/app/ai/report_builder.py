@@ -156,13 +156,34 @@ class ReportBuilder:
         else:
             lines.extend(
                 [
-                    "| Endpoint | VUs | RPS | p95 (ms) | Error % | HTTP 429 | Thresholds |",
-                    "|---|---|---|---|---|---|---|",
+                    "| Endpoint | Max VUs | Steps | Max Safe VUs | Breaking Point | RPS | p95 (ms) | Error % | Thresholds |",
+                    "|---|---|---|---|---|---|---|---|---|",
                 ]
             )
             for m in metrics:
-                lines.append(
-                    f"| `{m.get('endpoint')}` | {m.get('vus')} | {m.get('rps')} | {m.get('p95_latency_ms')} | {m.get('error_rate_percent')}% | {m.get('rate_limited_429_count', 0)} | {'PASS' if m.get('thresholds_passed') else 'FAIL'} |"
+                bp_label = (
+                    f"Step {m.get('breaking_point_step')}/{m.get('k6_steps', 1)} @ {m.get('breaking_point_vus')} VUs"
+                    if m.get("breaking_point_step")
+                    else ("None (Healthy)" if is_en else "Tidak ada (Stabil)")
                 )
+                lines.append(
+                    f"| `{m.get('endpoint')}` | {m.get('vus')} | {m.get('k6_steps', 1)} | {m.get('max_safe_vus', m.get('vus'))} | {bp_label} | {m.get('rps')} | {m.get('p95_latency_ms')} | {m.get('error_rate_percent')}% | {'PASS' if m.get('thresholds_passed') else 'FAIL'} |"
+                )
+            for m in metrics:
+                steps_rows = m.get("step_breakdown") or []
+                if steps_rows:
+                    lines.extend(
+                        [
+                            "",
+                            f"### {'Step-by-Step Load Ladder' if is_en else 'Rincian Beban Bertahap'}: `{m.get('endpoint')}`",
+                            "",
+                            "| Step | Target VUs | Requests | RPS | Avg (ms) | p95 (ms) | Error % | Status |",
+                            "|---|---|---|---|---|---|---|---|",
+                        ]
+                    )
+                    for sr in steps_rows:
+                        lines.append(
+                            f"| {sr.get('step')}/{sr.get('total_steps')} | {sr.get('target_vus')} | {sr.get('requests')} | {sr.get('rps')} | {sr.get('avg_latency_ms')} | {sr.get('p95_latency_ms')} | {sr.get('error_rate_percent')}% | {sr.get('status')} |"
+                        )
 
         return "\n".join(lines)

@@ -27,9 +27,10 @@ STATIC_EXTENSIONS = {
     ".map",
 }
 
-DATA_PATH_HINTS = ("/api/", "/search", "/list", "/items", "/products", "/users", "/records", "/query", "/data")
+DATA_PATH_HINTS = ("/api/", "/rest/", "/search", "/list", "/items", "/products", "/users", "/records", "/query", "/data")
 AUTH_PATH_HINTS = ("/login", "/signin", "/auth", "/oauth", "/sso", "/session", "/token")
 PASSWORD_FORM_RE = re.compile(r'<input[^>]+type=["\']password["\']', re.IGNORECASE)
+ID_SEGMENT_RE = re.compile(r"^(?:\d+|[0-9a-f]{8,}|[a-z]+_\d+)$", re.IGNORECASE)
 
 
 @dataclass
@@ -58,7 +59,7 @@ class LogicRouter:
         return any(path.endswith(ext) for ext in STATIC_EXTENSIONS)
 
     def is_get_data_candidate(self, endpoint: EndpointCandidate) -> bool:
-        """Identify GET data/query endpoints (or parameterized inputs) suitable for sqlmap."""
+        """Identify GET/POST/PUT/PATCH/DELETE data endpoints (query, body, JSON, or ID path) suitable for injection."""
         if not self.scope_guard.is_url_in_scope(endpoint.url):
             return False
         if self.is_static_asset(endpoint.url):
@@ -67,18 +68,27 @@ class LogicRouter:
         parsed = urlparse(endpoint.url)
         query_params = parse_qs(parsed.query, keep_blank_values=True)
         method = endpoint.method.upper()
+        path_lower = parsed.path.lower()
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        has_id_segment = len(segments) >= 2 and bool(ID_SEGMENT_RE.match(segments[-1]))
+
+        if query_params and method in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            return True
 
         if method == "GET":
-            if query_params:
-                return True
-            path_lower = parsed.path.lower()
             content_type = str(endpoint.response_headers.get("content-type", "")).lower()
-            if any(hint in path_lower for hint in DATA_PATH_HINTS) and "application/json" in content_type:
+            if any(hint in path_lower for hint in DATA_PATH_HINTS) and (
+                "application/json" in content_type or has_id_segment
+            ):
+                return True
+            if has_id_segment:
                 return True
 
-        if method in {"POST", "PUT", "PATCH"} and endpoint.request_body:
-            body_stripped = endpoint.request_body.strip()
-            if "=" in body_stripped or body_stripped.startswith("{"):
+        if method in {"POST", "PUT", "PATCH", "DELETE"}:
+            body_stripped = (endpoint.request_body or "").strip()
+            if "=" in body_stripped or body_stripped.startswith("{") or body_stripped.startswith("["):
+                return True
+            if has_id_segment or any(hint in path_lower for hint in DATA_PATH_HINTS):
                 return True
 
         return False

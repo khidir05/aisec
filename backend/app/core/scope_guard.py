@@ -95,6 +95,10 @@ class ScopeGuard:
         return safe_vus, safe_duration
 
     @staticmethod
+    def clamp_k6_steps(steps: int) -> int:
+        return max(1, min(int(steps or 1), 50))
+
+    @staticmethod
     def clamp_sqlmap_params(risk: int, level: int) -> tuple[int, int]:
         settings = get_settings()
         safe_risk = max(1, min(risk, settings.AISEC_MAX_SQLMAP_RISK))
