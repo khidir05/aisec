@@ -120,7 +120,8 @@ async fn run_k6(
 
     let max_wait = req.timeout_seconds.min(cfg.max_k6_duration + 60).clamp(5, 720);
     let mut cmd = Command::new("k6");
-    cmd.arg("run")
+    cmd.kill_on_drop(true)
+        .arg("run")
         .arg("--no-color")
         .arg("--summary-export")
         .arg(&summary_path)
@@ -183,7 +184,8 @@ async fn run_sqlmap(
     }
 
     let mut cmd = Command::new("sqlmap");
-    cmd.arg("-u")
+    cmd.kill_on_drop(true)
+        .arg("-u")
         .arg(&req.target_url)
         .arg("--batch")
         .arg("--disable-coloring")

@@ -272,7 +272,7 @@ export function CrucialKeyModal({
                   checked={mode === "EPHEMERAL"}
                   onChange={() => setMode("EPHEMERAL")}
                 />
-                Hapus Langsung (Ephemeral)
+                Ephemeral (Delete Immediately)
               </div>
               <p className="mt-1 text-slate-600 dark:text-slate-400">
                 Held temporarily in memory/Redis only and wiped immediately once Phase 2 completes. Never written to DB.
@@ -293,7 +293,7 @@ export function CrucialKeyModal({
                   checked={mode === "PERSISTENT"}
                   onChange={() => setMode("PERSISTENT")}
                 />
-                Simpan (Persistent Encrypted)
+                Persistent (AES-256-GCM Encrypted)
               </div>
               <p className="mt-1 text-slate-600 dark:text-slate-400">
                 Encrypted with AES-256-GCM for this project so future scans can reuse it automatically.

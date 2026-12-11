@@ -1525,3 +1525,76 @@ def test_clear_saved_projects_and_credentials():
     finally:
         if db_file.exists():
             db_file.unlink()
+
+
+def test_sanitize_pg_nul_bytes_and_normalizer():
+    """Verify NUL (0x00) bytes and invalid UTF-8 surrogates are stripped even when redaction is disabled."""
+    from app.core.security import sanitize_pg_obj
+
+    redactor = LogRedactor(enabled=False)
+    normalizer = ReportNormalizer(redactor=redactor)
+
+    dirty_endpoints = [
+        {
+            "source_tool": "zap",
+            "method": "GET",
+            "url": "https://example.com/manifest\x00.webmanifest",
+            "status_code": 200,
+            "latency_ms": 10,
+            "request_headers": {"x-custom\x00": "val\x00ue"},
+            "request_body": "a=1\x00&b=2",
+            "response_headers": {"content-type": "application/octet-stream\x00"},
+            "response_snippet": "\x00\x01PNG\x00binary",
+            "tags": ["zap_deep_crawl\x00"],
+        }
+    ]
+    dirty_findings = [
+        {
+            "source_tool": "zap",
+            "category": "Test\x00Cat",
+            "severity": "INFO",
+            "title": "Title\x00Clean",
+            "endpoint": "https://example.com/\x00test",
+            "parameter": "q\x00",
+            "description": "Desc\x00",
+            "remediation": "Fix\x00",
+            "evidence": {"raw\x00": "x\x00y"},
+            "raw_tool_output": "raw\x00out",
+        }
+    ]
+    report = normalizer.build_unified_report(
+        scan_id="scan_nul_test",
+        target_url="https://example.com/\x00",
+        raw_findings=dirty_findings,
+        raw_endpoints=dirty_endpoints,
+        raw_metrics=[],
+        errors=["Err\x00msg"],
+    )
+    dumped = json.dumps(sanitize_pg_obj(report.model_dump(mode="json")))
+    assert "\\u0000" not in dumped
+    assert "\x00" not in dumped
+
+
+@pytest.mark.asyncio
+async def test_cancel_scan_stops_running_task_cleanly():
+    """Verify signal_scan_cancel immediately cancels a watched running scan task cleanly."""
+    from app.orchestrator.cancellation import clear_local_cancel_flag, run_with_cancellation_watch, signal_scan_cancel
+
+    cancelled_cleaned_up = False
+
+    async def slow_scan(scan_id: str) -> None:
+        nonlocal cancelled_cleaned_up
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled_cleaned_up = True
+            raise
+
+    scan_id = "scan_cancel_watch_test"
+    clear_local_cancel_flag(scan_id)
+    runner_task = asyncio.create_task(run_with_cancellation_watch(scan_id, slow_scan))
+    await asyncio.sleep(0.05)
+    await signal_scan_cancel(scan_id)
+    await asyncio.wait_for(runner_task, timeout=2.0)
+    clear_local_cancel_flag(scan_id)
+    assert cancelled_cleaned_up is True

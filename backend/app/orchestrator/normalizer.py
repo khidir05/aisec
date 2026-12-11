@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from app.core.security import LogRedactor
+from app.core.security import LogRedactor, sanitize_pg_obj, sanitize_pg_text
 from app.runners.crawler import canonicalize_url
 from app.schemas.finding import (
     FindingSchema,
@@ -41,12 +41,13 @@ class ReportNormalizer:
         errors: list[str],
         sqlmap_candidate_count: int = 0,
     ) -> UnifiedReportSchema:
+        target_url = sanitize_pg_text(target_url)
         deduped_findings: list[FindingSchema] = []
         seen_finding_keys: set[tuple[str, str, str, str | None]] = set()
 
         sorted_raw = sorted(raw_findings, key=lambda f: SEVERITY_ORDER.get(str(f.get("severity", "INFO")).upper(), 4))
         for raw in sorted_raw:
-            safe = self.redactor.redact_obj(raw)
+            safe = sanitize_pg_obj(self.redactor.redact_obj(raw))
             sev_str = str(safe.get("severity", "INFO")).upper()
             if sev_str not in SEVERITY_ORDER:
                 sev_str = "INFO"
@@ -81,7 +82,7 @@ class ReportNormalizer:
         endpoints_out: list[NetworkEventSchema] = []
         seen_ep_keys: set[tuple[str, str, int]] = set()
         for ep in raw_endpoints:
-            safe_ep = self.redactor.redact_obj(ep)
+            safe_ep = sanitize_pg_obj(self.redactor.redact_obj(ep))
             method = str(safe_ep.get("method", "GET")).upper()
             url = str(safe_ep.get("url", target_url))
             status_code = int(safe_ep.get("status_code", 0) or 0)
@@ -107,7 +108,7 @@ class ReportNormalizer:
             )
 
         metrics_out: list[PerformanceMetricSchema] = [
-            PerformanceMetricSchema(**self.redactor.redact_obj(m)) for m in raw_metrics
+            PerformanceMetricSchema(**sanitize_pg_obj(self.redactor.redact_obj(m))) for m in raw_metrics
         ]
 
         counts = {s: 0 for s in SEVERITY_ORDER}
@@ -134,7 +135,7 @@ class ReportNormalizer:
             performance_score=perf_score,
         )
 
-        safe_errors = [self.redactor.redact_text(e) for e in errors]
+        safe_errors = [sanitize_pg_text(self.redactor.redact_text(str(e))) for e in errors]
 
         return UnifiedReportSchema(
             scan_id=scan_id,

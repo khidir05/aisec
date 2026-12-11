@@ -42,7 +42,7 @@ export default function NewScanPage() {
 
   // Pre-test AI & Report Export Configuration
   const [reportFormat, setReportFormat] = useState<ReportFormat>("markdown");
-  const [reportLanguage, setReportLanguage] = useState("id");
+  const [reportLanguage, setReportLanguage] = useState("en");
   const [sections, setSections] = useState<string[]>(ALL_SECTIONS.map((s) => s.id));
   const [autoExport, setAutoExport] = useState(false);
   const [aiBaseUrl, setAiBaseUrl] = useState("http://host.docker.internal:11434/v1");
@@ -292,8 +292,8 @@ export default function NewScanPage() {
               onChange={(e) => setDefaultSecretMode(e.target.value as SecretMode)}
               className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
             >
-              <option value="EPHEMERAL">Hapus Langsung (Ephemeral - Never stored to DB)</option>
-              <option value="PERSISTENT">Simpan (Persistent AES-256-GCM Encrypted)</option>
+              <option value="EPHEMERAL">Ephemeral (Delete Immediately - Never stored to DB)</option>
+              <option value="PERSISTENT">Persistent (Save AES-256-GCM Encrypted)</option>
             </select>
           </label>
 
@@ -405,7 +405,7 @@ export default function NewScanPage() {
               onChange={(e) => setReportLanguage(e.target.value)}
               className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
             >
-              <option value="id">Bahasa Indonesia</option>
+              <option value="id">Indonesian</option>
               <option value="en">English</option>
             </select>
           </label>

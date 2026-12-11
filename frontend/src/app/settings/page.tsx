@@ -9,7 +9,7 @@ export default function SettingsPage() {
   const [aiApiKey, setAiApiKey] = useState("");
   const [hasApiKey, setHasApiKey] = useState(false);
   const [aiModel, setAiModel] = useState("llama3.1");
-  const [defaultLanguage, setDefaultLanguage] = useState("id");
+  const [defaultLanguage, setDefaultLanguage] = useState("en");
   const [defaultFormat, setDefaultFormat] = useState<ReportFormat>("markdown");
   const [redactSensitiveData, setRedactSensitiveData] = useState(true);
   const [adminToken, setAdminTokenInput] = useState("");
@@ -200,7 +200,7 @@ export default function SettingsPage() {
                 onChange={(e) => setDefaultLanguage(e.target.value)}
                 className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
               >
-                <option value="id">Bahasa Indonesia</option>
+                <option value="id">Indonesian</option>
                 <option value="en">English</option>
               </select>
             </label>

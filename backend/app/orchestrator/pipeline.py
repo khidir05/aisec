@@ -14,7 +14,7 @@ from app.ai.report_builder import ReportBuilder
 from app.core.auth_exchange import exchange_login_credentials
 from app.core.events import event_hub
 from app.core.scope_guard import ScopeGuard
-from app.core.security import EphemeralKeyStore, LogRedactor, SecretVault
+from app.core.security import EphemeralKeyStore, LogRedactor, SecretVault, sanitize_pg_obj, sanitize_pg_text
 from app.core.state_machine import ScanState, assert_transition
 from app.db.session import get_session_factory
 from app.models.entities import AppSettings, Finding, NetworkEvent, ProjectCredential, ReportDocument, ScanJob, ScanLog
@@ -55,7 +55,7 @@ def _build_auth_materials(creds: dict[str, Any] | None) -> tuple[dict[str, str],
 
 
 async def _append_log(scan_id: str, phase: str, level: str, source: str, message: str, redactor: LogRedactor) -> None:
-    safe_msg = redactor.redact_text(message)
+    safe_msg = sanitize_pg_text(redactor.redact_text(message))
     factory = get_session_factory()
     async with factory() as db:
         db.add(ScanLog(scan_id=scan_id, phase=phase, level=level, source=source, message=safe_msg))
@@ -84,7 +84,7 @@ class BufferedLogSink:
         self._flush_lock = asyncio.Lock()
 
     async def __call__(self, level: str, source: str, msg: str) -> None:
-        safe_msg = self.redactor.redact_text(msg)
+        safe_msg = sanitize_pg_text(self.redactor.redact_text(msg))
         self._pending.append((self.phase, level, source, safe_msg))
         await event_hub.publish(
             self.scan_id,
@@ -243,17 +243,19 @@ async def run_phase_1(scan_id: str) -> None:
             if not job or job.state == ScanState.CANCELLED.value:
                 return
 
-            job.phase1_context = {
-                "raw_endpoints": raw_endpoints,
-                "raw_findings": raw_findings,
-                "errors": errors,
-                "sqlmap_targets": sqlmap_targets,
-                "k6_targets": k6_targets,
-            }
+            job.phase1_context = sanitize_pg_obj(
+                {
+                    "raw_endpoints": raw_endpoints,
+                    "raw_findings": raw_findings,
+                    "errors": errors,
+                    "sqlmap_targets": sqlmap_targets,
+                    "k6_targets": k6_targets,
+                }
+            )
 
             if needs_key:
                 job.state = assert_transition(ScanState(job.state), ScanState.WAITING_CRUCIAL_KEY).value
-                job.crucial_key_prompt = routing["crucial_key_prompt"]
+                job.crucial_key_prompt = sanitize_pg_obj(routing["crucial_key_prompt"])
                 await db.commit()
                 await _append_log(
                     scan_id,
@@ -277,8 +279,10 @@ async def run_phase_1(scan_id: str) -> None:
             await db.commit()
 
         await run_phase_2(scan_id)
+    except asyncio.CancelledError:
+        await _append_log(scan_id, ScanState.CANCELLED.value, "INFO", "orchestrator", "Phase 1 stopped/cancelled cleanly.", redactor)
     except Exception as exc:
-        err_text = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        err_text = sanitize_pg_text(f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
         async with factory() as db:
             job = await db.get(ScanJob, scan_id)
             if job and job.state not in {ScanState.FAILED.value, ScanState.CANCELLED.value}:
@@ -550,7 +554,7 @@ async def run_phase_2(scan_id: str) -> None:
             errors=all_errors,
             sqlmap_candidate_count=len(sqlmap_targets),
         )
-        unified_dict = unified.model_dump(mode="json")
+        unified_dict = sanitize_pg_obj(unified.model_dump(mode="json"))
 
         async with factory() as db:
             job = await db.get(ScanJob, scan_id)
@@ -565,16 +569,16 @@ async def run_phase_2(scan_id: str) -> None:
                     Finding(
                         scan_id=scan_id,
                         finding_code=f.id,
-                        source_tool=f.source_tool,
-                        category=f.category,
+                        source_tool=sanitize_pg_text(f.source_tool),
+                        category=sanitize_pg_text(f.category),
                         severity=f.severity.value,
-                        title=f.title,
-                        endpoint=f.endpoint,
-                        parameter=f.parameter,
-                        description=f.description,
-                        remediation=f.remediation,
-                        evidence=f.evidence,
-                        raw_tool_output=f.raw_tool_output,
+                        title=sanitize_pg_text(f.title),
+                        endpoint=sanitize_pg_text(f.endpoint),
+                        parameter=sanitize_pg_text(f.parameter) if f.parameter else None,
+                        description=sanitize_pg_text(f.description),
+                        remediation=sanitize_pg_text(f.remediation),
+                        evidence=sanitize_pg_obj(f.evidence),
+                        raw_tool_output=sanitize_pg_text(f.raw_tool_output),
                     )
                 )
 
@@ -582,16 +586,16 @@ async def run_phase_2(scan_id: str) -> None:
                 db.add(
                     NetworkEvent(
                         scan_id=scan_id,
-                        source_tool=ep.source_tool,
-                        method=ep.method,
-                        url=ep.url,
+                        source_tool=sanitize_pg_text(ep.source_tool),
+                        method=sanitize_pg_text(ep.method),
+                        url=sanitize_pg_text(ep.url),
                         status_code=ep.status_code,
                         latency_ms=ep.latency_ms,
-                        request_headers=ep.request_headers,
-                        request_body=ep.request_body,
-                        response_headers=ep.response_headers,
-                        response_snippet=ep.response_snippet,
-                        tags=ep.tags,
+                        request_headers=sanitize_pg_obj(ep.request_headers),
+                        request_body=sanitize_pg_text(ep.request_body),
+                        response_headers=sanitize_pg_obj(ep.response_headers),
+                        response_snippet=sanitize_pg_text(ep.response_snippet),
+                        tags=sanitize_pg_obj(ep.tags),
                     )
                 )
 
@@ -618,9 +622,12 @@ async def run_phase_2(scan_id: str) -> None:
         if pretest_cfg.get("auto_export"):
             await export_scan_document(scan_id=scan_id, override_config=None)
 
+    except asyncio.CancelledError:
+        final_phase = ScanState.CANCELLED.value
+        await _append_log(scan_id, ScanState.CANCELLED.value, "INFO", "orchestrator", "Phase 2 stopped/cancelled cleanly.", redactor)
     except Exception as exc:
         final_phase = ScanState.FAILED.value
-        err_text = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        err_text = sanitize_pg_text(f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
         async with factory() as db:
             job = await db.get(ScanJob, scan_id)
             if job and job.state not in {ScanState.FAILED.value, ScanState.CANCELLED.value}:

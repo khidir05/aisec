@@ -128,7 +128,7 @@ def is_javascript_url(url: str) -> bool:
 
 def canonicalize_url(raw_url: str, base_url: str | None = None) -> str | None:
     """Resolve relative references, strip fragments, normalize host/default port, and reject crawler traps."""
-    candidate = (raw_url or "").strip()
+    candidate = (raw_url or "").replace("\x00", "").strip()
     if not candidate:
         return None
 
@@ -721,8 +721,17 @@ class DeepCrawler:
 
                     headers_dict = {k.lower(): v for k, v in resp.headers.items()}
                     raw_set_cookies = resp.headers.get_list("set-cookie")
-                    content_type = headers_dict.get("content-type", "")
-                    body_text = resp.text if "text" in content_type or "json" in content_type or "xml" in content_type or "javascript" in content_type or not content_type else ""
+                    content_type = headers_dict.get("content-type", "").lower()
+                    is_binary_ct = any(
+                        bt in content_type
+                        for bt in ("octet-stream", "wasm", "pdf", "zip", "gzip", "image/", "audio/", "video/", "font/")
+                    )
+                    is_text_ct = any(
+                        tt in content_type for tt in ("text/", "json", "xml", "javascript", "xhtml", "urlencoded")
+                    )
+                    body_text = ""
+                    if not is_binary_ct and (is_text_ct or (not content_type and b"\x00" not in resp.content[:1024])):
+                        body_text = resp.text.replace("\x00", "")
 
                     result.endpoints.append(
                         self.redactor.redact_obj(

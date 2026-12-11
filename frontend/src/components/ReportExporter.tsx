@@ -14,7 +14,7 @@ interface ReportExporterProps {
 
 export function ReportExporter({ scanId, pretestConfig, documents, onExported }: ReportExporterProps) {
   const [format, setFormat] = useState<ReportFormat>(pretestConfig?.format || "markdown");
-  const [language, setLanguage] = useState<string>(pretestConfig?.language || "id");
+  const [language, setLanguage] = useState<string>(pretestConfig?.language || "en");
   const [model, setModel] = useState<string>(pretestConfig?.ai?.model || "llama3.1");
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -89,7 +89,7 @@ export function ReportExporter({ scanId, pretestConfig, documents, onExported }:
             onChange={(e) => setLanguage(e.target.value)}
             className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
           >
-            <option value="id">Bahasa Indonesia</option>
+            <option value="id">Indonesian</option>
             <option value="en">English</option>
           </select>
         </label>

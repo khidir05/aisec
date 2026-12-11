@@ -36,7 +36,7 @@ class AIConfigSchema(BaseModel):
 
 
 class PretestReportConfigSchema(BaseModel):
-    language: str = Field(default="id")  # "id" | "en"
+    language: str = Field(default="en")  # "en" | "id"
     format: ReportFormat = Field(default=ReportFormat.MARKDOWN)
     sections: list[str] = Field(
         default_factory=lambda: [

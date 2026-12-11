@@ -16,6 +16,34 @@ from app.core.config import get_settings
 
 logger = logging.getLogger("aisec.security")
 REDACTED_MARKER = "***REDACTED***"
+
+
+def sanitize_pg_text(value: str) -> str:
+    """Remove NUL (0x00) bytes and repair lone surrogates before PostgreSQL UTF-8 persistence."""
+    if not value:
+        return value
+    cleaned = value.replace("\x00", "")
+    try:
+        cleaned.encode("utf-8")
+        return cleaned
+    except UnicodeEncodeError:
+        return cleaned.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def sanitize_pg_obj(data: Any) -> Any:
+    """Recursively strip 0x00 NUL bytes from strings, lists, tuples, and dict keys/values."""
+    if isinstance(data, str):
+        return sanitize_pg_text(data)
+    if isinstance(data, list):
+        return [sanitize_pg_obj(item) for item in data]
+    if isinstance(data, tuple):
+        return [sanitize_pg_obj(item) for item in data]
+    if isinstance(data, dict):
+        return {
+            (sanitize_pg_text(k) if isinstance(k, str) else k): sanitize_pg_obj(v)
+            for k, v in data.items()
+        }
+    return data
 _WARNED_DEFAULT_KEY = False
 
 

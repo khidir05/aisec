@@ -6,7 +6,6 @@ import asyncio
 import json
 import re
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -400,8 +399,26 @@ class SqlmapRunner(BaseRunner):
                     if str(hk).lower() != "cookie":
                         cmd.extend(["--header", f"{hk}: {hv}"])
 
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=payload["timeout_seconds"], check=False)
-                return {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=payload["timeout_seconds"])
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    return {"exit_code": -1, "stdout": "", "stderr": "sqlmap execution timed out"}
+                except asyncio.CancelledError:
+                    proc.kill()
+                    await proc.wait()
+                    raise
+                return {
+                    "exit_code": proc.returncode if proc.returncode is not None else -1,
+                    "stdout": out_b.decode("utf-8", errors="replace"),
+                    "stderr": err_b.decode("utf-8", errors="replace"),
+                }
             except FileNotFoundError:
                 return {"exit_code": -1, "stdout": "", "stderr": "Local sqlmap binary not installed"}
             finally:

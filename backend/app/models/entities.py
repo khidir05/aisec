@@ -135,7 +135,7 @@ class ReportDocument(Base):
     id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: _new_id("doc"))
     scan_id: Mapped[str] = mapped_column(ForeignKey("scan_jobs.id", ondelete="CASCADE"), index=True)
     format: Mapped[str] = mapped_column(String(16), nullable=False)  # markdown | pdf | docx
-    language: Mapped[str] = mapped_column(String(16), default="id")
+    language: Mapped[str] = mapped_column(String(16), default="en")
     ai_endpoint: Mapped[str] = mapped_column(String(255), default="")
     ai_model: Mapped[str] = mapped_column(String(120), default="")
     content_markdown: Mapped[str] = mapped_column(Text, default="")
@@ -152,7 +152,7 @@ class AppSettings(Base):
     ai_base_url: Mapped[str] = mapped_column(String(512), default="http://host.docker.internal:11434/v1")
     ai_api_key_encrypted: Mapped[str] = mapped_column(Text, default="")
     ai_model: Mapped[str] = mapped_column(String(120), default="llama3.1")
-    default_language: Mapped[str] = mapped_column(String(16), default="id")
+    default_language: Mapped[str] = mapped_column(String(16), default="en")
     default_format: Mapped[str] = mapped_column(String(16), default="markdown")
     redact_sensitive_data: Mapped[bool] = mapped_column(Boolean, default=True)
     default_sections: Mapped[list[str]] = mapped_column(

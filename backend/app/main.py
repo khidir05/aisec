@@ -25,6 +25,7 @@ from app.core.security import LogRedactor, SecretVault
 from app.core.state_machine import ScanState, assert_transition
 from app.db.session import dispose_db, get_db, init_db
 from app.models.entities import AppSettings, Project, ProjectCredential, ReportDocument, ScanJob, ScanLog
+from app.orchestrator.cancellation import clear_local_cancel_flag, signal_scan_cancel
 from app.orchestrator.pipeline import ephemeral_store, export_scan_document
 from app.schemas.finding import (
     AIConfigSchema,
@@ -185,6 +186,7 @@ async def _delete_project_if_idle(project: Project, db: AsyncSession) -> bool:
     if any(s.state in active_states for s in scans):
         return False
     for s in scans:
+        await signal_scan_cancel(s.id)
         await _cleanup_scan_files(s.id, db)
         await ephemeral_store.wipe(s.id)
     await db.delete(project)
@@ -276,6 +278,7 @@ async def start_scan(req: StartScanRequest, db: AsyncSession = Depends(get_db)) 
     await db.commit()
     await db.refresh(job)
 
+    clear_local_cancel_flag(job.id)
     await dispatch_phase_1(job.id)
     return _serialize_scan(job)
 
@@ -358,6 +361,7 @@ async def cancel_scan(scan_id: str, db: AsyncSession = Depends(get_db)) -> dict[
 
     job.state = ScanState.CANCELLED.value
     await db.commit()
+    await signal_scan_cancel(scan_id)
     await ephemeral_store.wipe(scan_id)
     await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.CANCELLED.value})
     return _serialize_scan(job)
@@ -379,6 +383,7 @@ async def delete_scan(scan_id: str, db: AsyncSession = Depends(get_db)) -> dict[
     if not job:
         raise HTTPException(status_code=404, detail="Scan not found")
 
+    await signal_scan_cancel(scan_id)
     await _cleanup_scan_files(scan_id, db)
     await ephemeral_store.wipe(scan_id)
     await db.delete(job)
@@ -394,6 +399,7 @@ async def clear_scan_history(include_active: bool = False, db: AsyncSession = De
     for job in rows:
         if not include_active and job.state in active_states:
             continue
+        await signal_scan_cancel(job.id)
         await _cleanup_scan_files(job.id, db)
         await ephemeral_store.wipe(job.id)
         await db.delete(job)

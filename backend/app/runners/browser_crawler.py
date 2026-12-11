@@ -142,7 +142,7 @@ INTERACTIVE_ELEMENTS_JS = """
 
 def canonicalize_browser_url(raw_url: str, base_url: str | None = None) -> str | None:
     """Resolve relative links while preserving SPA hash routes (#/...) and stripping anchor fragments."""
-    candidate = (raw_url or "").strip()
+    candidate = (raw_url or "").replace("\x00", "").strip()
     if not candidate:
         return None
     lower = candidate.lower()
@@ -492,6 +492,8 @@ class PlaywrightBrowserCrawler:
 
         primary_canon = canonicalize_browser_url(self.scope_guard.target_url)
 
+        browser = None
+        context = None
         try:
             async with async_playwright() as p:
                 browser, launch_label = await _launch_playwright_browser(p)
@@ -549,11 +551,20 @@ class PlaywrightBrowserCrawler:
                         resp_headers = {k.lower(): v for k, v in (await resp.all_headers()).items()}
                         req_headers = {k.lower(): v for k, v in (await req.all_headers()).items()}
                         content_type = resp_headers.get("content-type", "").lower()
+                        is_binary_ct = any(
+                            bt in content_type
+                            for bt in ("octet-stream", "wasm", "pdf", "zip", "gzip", "image/", "audio/", "video/", "font/")
+                        )
+                        is_text_ct = any(
+                            tt in content_type for tt in ("text/", "json", "xml", "javascript", "xhtml", "urlencoded")
+                        )
 
                         body_text = ""
-                        if "text" in content_type or "json" in content_type or "xml" in content_type or "html" in content_type or not content_type:
+                        if not is_binary_ct and (is_text_ct or not content_type):
                             try:
-                                body_text = await resp.text()
+                                raw_txt = await resp.text()
+                                if "\x00" not in raw_txt[:1024]:
+                                    body_text = raw_txt.replace("\x00", "")
                             except Exception:
                                 body_text = ""
 
@@ -785,13 +796,22 @@ class PlaywrightBrowserCrawler:
 
                 if pending_tasks:
                     await asyncio.gather(*list(pending_tasks), return_exceptions=True)
-
                 await context.close()
+                context = None
                 await browser.close()
+                browser = None
                 await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             await self._log("WARN", f"Playwright browser crawler skipped/stopped ({exc}); HTTP crawler coverage remains active.")
             return result
+        finally:
+            for t in list(pending_tasks):
+                if not t.done():
+                    t.cancel()
+            if pending_tasks:
+                await asyncio.gather(*list(pending_tasks), return_exceptions=True)
 
         await self._log(
             "INFO",

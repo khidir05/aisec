@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -457,19 +457,38 @@ class K6Runner(BaseRunner):
 
         if mode == "local":
             tmp_dir = Path(tempfile.mkdtemp(prefix="aisec_k6_local_"))
+            proc: asyncio.subprocess.Process | None = None
             try:
                 script_path = tmp_dir / "script.js"
                 summary_path = tmp_dir / "summary.json"
                 script_path.write_text(script_js, encoding="utf-8")
-                proc = subprocess.run(
-                    ["k6", "run", "--no-color", "--summary-export", str(summary_path), str(script_path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
+                proc = await asyncio.create_subprocess_exec(
+                    "k6",
+                    "run",
+                    "--no-color",
+                    "--summary-export",
+                    str(summary_path),
+                    str(script_path),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
                 )
+                try:
+                    out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    return {"exit_code": -1, "stdout": "", "stderr": "k6 execution timed out", "summary": {}}
+                except asyncio.CancelledError:
+                    proc.kill()
+                    await proc.wait()
+                    raise
                 summary_data = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
-                return {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr, "summary": summary_data}
+                return {
+                    "exit_code": proc.returncode if proc.returncode is not None else -1,
+                    "stdout": out_b.decode("utf-8", errors="replace"),
+                    "stderr": err_b.decode("utf-8", errors="replace"),
+                    "summary": summary_data,
+                }
             except FileNotFoundError:
                 return {"exit_code": -1, "stdout": "", "stderr": "Local k6 binary not installed", "summary": {}}
             finally:
