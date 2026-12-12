@@ -14,6 +14,8 @@ from urllib.parse import parse_qsl, urldefrag, urlencode, urljoin, urlparse, url
 
 import httpx
 
+from app.core.config import get_settings
+from app.core.cpu_guard import CpuGovernor
 from app.core.scope_guard import ScopeGuard
 from app.core.security import LogRedactor
 from app.runners.base_runner import LogSink, RunnerResult
@@ -607,11 +609,14 @@ class DeepCrawler:
         redactor: LogRedactor,
         log_sink: LogSink | None = None,
         source_tool: str = "zap",
+        max_cpu_percent: int | None = None,
     ) -> None:
         self.scope_guard = scope_guard
         self.redactor = redactor
         self.log_sink = log_sink
         self.source_tool = source_tool
+        pct = max_cpu_percent if max_cpu_percent is not None else get_settings().AISEC_MAX_CPU_PERCENT
+        self.cpu_governor = CpuGovernor(max_cpu_percent=pct)
 
     async def _log(self, level: str, msg: str) -> None:
         if self.log_sink:
@@ -829,6 +834,7 @@ class DeepCrawler:
                     batch_pages.append(item)
 
                 if batch_pages:
+                    await self.cpu_governor.pace()
                     await asyncio.gather(*(fetch_page(u, d, spec) for u, d, spec in batch_pages))
 
                 batch_scripts: list[str] = []
@@ -903,5 +909,6 @@ class DeepCrawler:
                 pass
 
         for idx in range(0, len(tasks), 8):
+            await self.cpu_governor.pace()
             chunk = tasks[idx : idx + 8]
             await asyncio.gather(*(check_reflection(u, p, tu) for u, p, tu in chunk))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,7 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.provider import AIProvider
 from app.core.config import get_settings
+from app.core.cpu_guard import CpuGovernor, sample_system_cpu_percent
 from app.core.events import event_hub
+from app.core.gpu_accel import detect_gpu_hardware
 from app.core.scope_guard import ScopeGuard, ScopeViolationError, is_private_or_loopback, normalize_target_url
 from app.core.security import LogRedactor, SecretVault
 from app.core.state_machine import ScanState, assert_transition
@@ -27,6 +30,7 @@ from app.db.session import dispose_db, get_db, init_db
 from app.models.entities import AppSettings, Project, ProjectCredential, ReportDocument, ScanJob, ScanLog
 from app.orchestrator.cancellation import clear_local_cancel_flag, signal_scan_cancel
 from app.orchestrator.pipeline import ephemeral_store, export_scan_document
+from app.runners.zap_runner import ZapRunner
 from app.schemas.finding import (
     AIConfigSchema,
     AppSettingsUpdate,
@@ -351,6 +355,26 @@ async def submit_crucial_key(
     return _serialize_scan(job)
 
 
+async def _abort_external_engines() -> None:
+    """Stop active OWASP ZAP scans and Rust runner jobs immediately on cancellation."""
+    cur = get_settings()
+    if cur.ENVIRONMENT == "test":
+        return
+    try:
+        await ZapRunner(redactor=LogRedactor()).stop_all_scans()
+    except Exception:
+        pass
+    if cur.RUNNER_MODE == "remote":
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                await client.post(
+                    f"{cur.RUNNER_SERVICE_URL.rstrip('/')}/control/abort",
+                    headers={"X-Runner-Token": cur.AISEC_RUNNER_TOKEN},
+                )
+        except Exception:
+            pass
+
+
 @app.post("/api/scans/{scan_id}/cancel")
 async def cancel_scan(scan_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     job = await db.get(ScanJob, scan_id)
@@ -362,6 +386,7 @@ async def cancel_scan(scan_id: str, db: AsyncSession = Depends(get_db)) -> dict[
     job.state = ScanState.CANCELLED.value
     await db.commit()
     await signal_scan_cancel(scan_id)
+    await _abort_external_engines()
     await ephemeral_store.wipe(scan_id)
     await event_hub.publish(scan_id, {"type": "state_change", "state": ScanState.CANCELLED.value})
     return _serialize_scan(job)
@@ -558,6 +583,8 @@ async def get_app_settings(db: AsyncSession = Depends(get_db)) -> dict[str, Any]
         "default_format": row.default_format,
         "default_sections": row.default_sections,
         "redact_sensitive_data": bool(row.redact_sensitive_data if row.redact_sensitive_data is not None else True),
+        "max_cpu_percent": int(row.max_cpu_percent if row.max_cpu_percent is not None else settings.AISEC_MAX_CPU_PERCENT),
+        "gpu_mode": row.gpu_mode or settings.AISEC_GPU_MODE,
     }
 
 
@@ -582,6 +609,10 @@ async def update_app_settings(req: AppSettingsUpdate, db: AsyncSession = Depends
         row.default_sections = req.default_sections
     if req.redact_sensitive_data is not None:
         row.redact_sensitive_data = req.redact_sensitive_data
+    if req.max_cpu_percent is not None:
+        row.max_cpu_percent = max(25, min(100, int(req.max_cpu_percent)))
+    if req.gpu_mode is not None:
+        row.gpu_mode = req.gpu_mode
 
     await db.commit()
     await db.refresh(row)
@@ -593,6 +624,25 @@ async def update_app_settings(req: AppSettingsUpdate, db: AsyncSession = Depends
         "default_format": row.default_format,
         "default_sections": row.default_sections,
         "redact_sensitive_data": bool(row.redact_sensitive_data if row.redact_sensitive_data is not None else True),
+        "max_cpu_percent": int(row.max_cpu_percent if row.max_cpu_percent is not None else settings.AISEC_MAX_CPU_PERCENT),
+        "gpu_mode": row.gpu_mode or settings.AISEC_GPU_MODE,
+    }
+
+
+@app.get("/api/system/resources")
+async def get_system_resources(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    row = await db.get(AppSettings, 1)
+    max_cpu = int(row.max_cpu_percent if row and row.max_cpu_percent is not None else settings.AISEC_MAX_CPU_PERCENT)
+    gpu_mode = (row.gpu_mode if row and row.gpu_mode else settings.AISEC_GPU_MODE)
+    gov = CpuGovernor(max_cpu_percent=max_cpu)
+    gpu_info = detect_gpu_hardware()
+    return {
+        "cpu_count": os.cpu_count() or 1,
+        "cpu_usage_percent": sample_system_cpu_percent(),
+        "max_cpu_percent": gov.max_cpu_percent,
+        "worker_cap": gov.max_workers(),
+        "gpu_mode": gpu_mode,
+        "gpu": gpu_info,
     }
 
 

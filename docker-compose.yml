@@ -106,6 +106,10 @@ services:
       PROXY_CONTROL_URL: ${PROXY_CONTROL_URL:-http://proxy:17489}
       AISEC_ENCRYPTION_KEY: ${AISEC_ENCRYPTION_KEY:-}
       AISEC_RUNNER_TOKEN: ${AISEC_RUNNER_TOKEN:-aisec_internal_runner_token_change_me}
+      AISEC_MAX_CPU_PERCENT: ${AISEC_MAX_CPU_PERCENT:-90}
+      AISEC_GPU_MODE: ${AISEC_GPU_MODE:-auto}
+      AISEC_MAX_K6_VUS: ${AISEC_MAX_K6_VUS:-2000}
+      AISEC_MAX_K6_DURATION_SECONDS: ${AISEC_MAX_K6_DURATION_SECONDS:-600}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:17400,http://127.0.0.1:17400}
     ports:
       - "${AISEC_API_PORT:-17410}:17410"
@@ -140,6 +144,10 @@ services:
       PROXY_CONTROL_URL: ${PROXY_CONTROL_URL:-http://proxy:17489}
       AISEC_ENCRYPTION_KEY: ${AISEC_ENCRYPTION_KEY:-}
       AISEC_RUNNER_TOKEN: ${AISEC_RUNNER_TOKEN:-aisec_internal_runner_token_change_me}
+      AISEC_MAX_CPU_PERCENT: ${AISEC_MAX_CPU_PERCENT:-90}
+      AISEC_GPU_MODE: ${AISEC_GPU_MODE:-auto}
+      AISEC_MAX_K6_VUS: ${AISEC_MAX_K6_VUS:-2000}
+      AISEC_MAX_K6_DURATION_SECONDS: ${AISEC_MAX_K6_DURATION_SECONDS:-600}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

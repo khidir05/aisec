@@ -9,6 +9,7 @@ import type {
   ScanJobItem,
   ScanLogItem,
   SecretMode,
+  SystemResourcesData,
   UnifiedReport,
 } from "./types";
 
@@ -165,6 +166,7 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) }
     ),
   getSettings: () => apiFetch<AppSettingsData>("/api/settings"),
+  getSystemResources: () => apiFetch<SystemResourcesData>("/api/system/resources"),
   updateSettings: (payload: {
     ai_base_url?: string;
     ai_api_key?: string;
@@ -173,6 +175,8 @@ export const api = {
     default_format?: ReportFormat;
     default_sections?: string[];
     redact_sensitive_data?: boolean;
+    max_cpu_percent?: number;
+    gpu_mode?: "auto" | "gpu" | "cpu";
   }) => apiFetch<AppSettingsData>("/api/settings", { method: "PUT", body: JSON.stringify(payload) }),
   testAiConnection: (payload: AIConfig) =>
     apiFetch<{ ok: boolean; detail: string }>("/api/settings/test-ai", { method: "POST", body: JSON.stringify(payload) }),

@@ -200,4 +200,21 @@ export interface AppSettingsData {
   default_format: ReportFormat;
   default_sections: string[];
   redact_sensitive_data: boolean;
+  max_cpu_percent?: number;
+  gpu_mode?: "auto" | "gpu" | "cpu";
+}
+
+export interface SystemResourcesData {
+  cpu_count: number;
+  cpu_usage_percent: number;
+  max_cpu_percent: number;
+  worker_cap: number;
+  gpu_mode: "auto" | "gpu" | "cpu";
+  gpu: {
+    available: boolean;
+    vendor: string;
+    device_name: string;
+    dri_render_nodes: string[];
+    nvidia_nodes: string[];
+  };
 }

@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { api, getAdminToken, setAdminToken } from "@/lib/api";
-import type { ProjectCredentialItem, ProjectItem, ReportFormat } from "@/lib/types";
+import type { ProjectCredentialItem, ProjectItem, ReportFormat, SystemResourcesData } from "@/lib/types";
 
 export default function SettingsPage() {
   const [aiBaseUrl, setAiBaseUrl] = useState("http://host.docker.internal:11434/v1");
@@ -12,6 +12,9 @@ export default function SettingsPage() {
   const [defaultLanguage, setDefaultLanguage] = useState("en");
   const [defaultFormat, setDefaultFormat] = useState<ReportFormat>("markdown");
   const [redactSensitiveData, setRedactSensitiveData] = useState(true);
+  const [maxCpuPercent, setMaxCpuPercent] = useState(90);
+  const [gpuMode, setGpuMode] = useState<"auto" | "gpu" | "cpu">("auto");
+  const [sysResources, setSysResources] = useState<SystemResourcesData | null>(null);
   const [adminToken, setAdminTokenInput] = useState("");
   const [loadingSettings, setLoadingSettings] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -35,6 +38,15 @@ export default function SettingsPage() {
       setDefaultLanguage(s.default_language);
       setDefaultFormat(s.default_format);
       setRedactSensitiveData(s.redact_sensitive_data ?? true);
+      setMaxCpuPercent(s.max_cpu_percent ?? 90);
+      setGpuMode(s.gpu_mode || "auto");
+
+      try {
+        const res = await api.getSystemResources();
+        setSysResources(res);
+      } catch {
+        setSysResources(null);
+      }
 
       const px = await api.getProxyStatus();
       setProxyStatus({ online: px.online, proxy_port: px.proxy_port });
@@ -72,10 +84,20 @@ export default function SettingsPage() {
         default_language: defaultLanguage,
         default_format: defaultFormat,
         redact_sensitive_data: redactSensitiveData,
+        max_cpu_percent: maxCpuPercent,
+        gpu_mode: gpuMode,
       });
       setHasApiKey(updated.has_api_key);
       setRedactSensitiveData(updated.redact_sensitive_data ?? true);
+      setMaxCpuPercent(updated.max_cpu_percent ?? 90);
+      setGpuMode(updated.gpu_mode || "auto");
       setAiApiKey("");
+      try {
+        const res = await api.getSystemResources();
+        setSysResources(res);
+      } catch {
+        // Keep previous hardware snapshot if metrics endpoint is temporarily unreachable.
+      }
       setStatusMsg({ ok: true, text: "Settings saved." });
     } catch (err) {
       setStatusMsg({ ok: false, text: err instanceof Error ? err.message : "Failed to save settings" });
@@ -275,6 +297,64 @@ export default function SettingsPage() {
               Unredacted mode is selected: new scans, Repeater responses, and exported reports will show raw tokens and headers. Previously saved scan records keep their original masking.
             </div>
           )}
+        </fieldset>
+
+        <fieldset className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-3">
+          <legend className="px-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+            Processor Guardrail &amp; GPU Acceleration
+          </legend>
+          {sysResources && (
+            <div className="flex flex-wrap gap-2 text-xs">
+              <span className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1">
+                CPU Cores: <span className="font-mono font-semibold">{sysResources.cpu_count}</span> (Worker Cap: <span className="font-mono font-semibold">{sysResources.worker_cap}</span>)
+              </span>
+              <span className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1">
+                Live CPU Load: <span className="font-mono font-semibold">{sysResources.cpu_usage_percent}%</span> / Cap <span className="font-mono font-semibold">{sysResources.max_cpu_percent}%</span>
+              </span>
+              <span className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1">
+                Detected GPU:{" "}
+                <span className="font-semibold">
+                  {sysResources.gpu.available
+                    ? `${sysResources.gpu.vendor.toUpperCase()} (${sysResources.gpu.device_name})`
+                    : "None (CPU Fallback Active)"}
+                </span>
+              </span>
+            </div>
+          )}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label className="block space-y-1">
+              <span className="text-xs font-medium">Max CPU Usage Cap (%)</span>
+              <input
+                type="number"
+                min={25}
+                max={100}
+                value={maxCpuPercent}
+                onChange={(e) => {
+                  const n = Number(e.target.value);
+                  if (!Number.isNaN(n)) setMaxCpuPercent(Math.max(25, Math.min(100, Math.round(n))));
+                }}
+                className="w-full min-h-[44px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+              />
+              <span className="block text-xs text-slate-600 dark:text-slate-400">
+                Paces ZAP threads, crawler concurrency, SQLMap, and k6 workers to hold host CPU load around or below 90% instead of spiking to 100%.
+              </span>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-medium">GPU Hardware Acceleration</span>
+              <select
+                value={gpuMode}
+                onChange={(e) => setGpuMode(e.target.value as "auto" | "gpu" | "cpu")}
+                className="w-full min-h-[44px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+              >
+                <option value="auto">Auto Detect (Intel Iris / NVIDIA / AMD)</option>
+                <option value="gpu">Prefer GPU Hardware Acceleration</option>
+                <option value="cpu">Force CPU Software Rendering</option>
+              </select>
+              <span className="block text-xs text-slate-600 dark:text-slate-400">
+                Offloads Chromium browser rendering, WebGL, and compositing to Intel Iris, NVIDIA, or AMD GPUs with automatic CPU fallback if unavailable.
+              </span>
+            </label>
+          </div>
         </fieldset>
 
         <div className="flex flex-wrap items-center gap-3">

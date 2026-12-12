@@ -51,6 +51,14 @@ async def init_db() -> None:
                     sync_conn.execute(
                         text("ALTER TABLE app_settings ADD COLUMN redact_sensitive_data BOOLEAN NOT NULL DEFAULT TRUE")
                     )
+                if "max_cpu_percent" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE app_settings ADD COLUMN max_cpu_percent INTEGER NOT NULL DEFAULT 90")
+                    )
+                if "gpu_mode" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE app_settings ADD COLUMN gpu_mode VARCHAR(16) NOT NULL DEFAULT 'auto'")
+                    )
 
         await conn.run_sync(_ensure_columns)
 

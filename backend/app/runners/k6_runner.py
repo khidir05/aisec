@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 import httpx
 
 from app.core.config import get_settings
+from app.core.cpu_guard import CpuGovernor
 from app.core.scope_guard import ScopeGuard
 from app.core.security import LogRedactor
 from app.runners.base_runner import BaseRunner, LogSink, RunnerResult
@@ -155,9 +157,12 @@ class K6Runner(BaseRunner):
         duration_seconds: int = 15,
         auth_headers: dict[str, str] | None = None,
         steps: int = 5,
+        max_cpu_percent: int | None = None,
     ) -> RunnerResult:
         result = RunnerResult(source_tool=self.tool_name)
         settings = get_settings()
+        cpu_pct = max_cpu_percent if max_cpu_percent is not None else settings.AISEC_MAX_CPU_PERCENT
+        governor = CpuGovernor(max_cpu_percent=cpu_pct)
 
         safe_vus, safe_duration = scope_guard.clamp_k6_params(vus, duration_seconds)
         safe_steps = scope_guard.clamp_k6_steps(steps)
@@ -192,6 +197,7 @@ class K6Runner(BaseRunner):
             script_js,
             effective_duration + 45,
             stages=stages,
+            gomaxprocs=governor.max_workers(),
         )
 
         stdout = self.redactor.redact_text(exec_out.get("stdout", ""))
@@ -414,6 +420,7 @@ class K6Runner(BaseRunner):
         script_js: str,
         timeout_seconds: int,
         stages: list[dict[str, int]] | None = None,
+        gomaxprocs: int = 2,
     ) -> dict[str, Any]:
         if mode == "mock":
             stage_list = stages or [{"step": 1, "target_vus": 15, "duration_seconds": 15}]
@@ -462,6 +469,8 @@ class K6Runner(BaseRunner):
                 script_path = tmp_dir / "script.js"
                 summary_path = tmp_dir / "summary.json"
                 script_path.write_text(script_js, encoding="utf-8")
+                k6_env = os.environ.copy()
+                k6_env["GOMAXPROCS"] = str(max(1, gomaxprocs))
                 proc = await asyncio.create_subprocess_exec(
                     "k6",
                     "run",
@@ -469,6 +478,7 @@ class K6Runner(BaseRunner):
                     "--summary-export",
                     str(summary_path),
                     str(script_path),
+                    env=k6_env,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -498,7 +508,11 @@ class K6Runner(BaseRunner):
             async with httpx.AsyncClient(timeout=float(timeout_seconds + 20)) as client:
                 resp = await client.post(
                     f"{service_url.rstrip('/')}/run/k6",
-                    json={"script_js": script_js, "timeout_seconds": timeout_seconds},
+                    json={
+                        "script_js": script_js,
+                        "timeout_seconds": timeout_seconds,
+                        "gomaxprocs": max(1, gomaxprocs),
+                    },
                     headers={"X-Runner-Token": runner_token},
                 )
                 resp.raise_for_status()

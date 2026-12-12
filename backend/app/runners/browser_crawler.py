@@ -10,6 +10,9 @@ from collections import deque
 from typing import Any
 from urllib.parse import urldefrag, urljoin, urlparse, urlunparse
 
+from app.core.config import get_settings
+from app.core.cpu_guard import CpuGovernor
+from app.core.gpu_accel import build_chromium_launch_profile
 from app.core.scope_guard import ScopeGuard
 from app.core.security import LogRedactor
 from app.runners.base_runner import LogSink, RunnerResult
@@ -226,33 +229,43 @@ def _extract_token_from_json_obj(obj: Any) -> str | None:
     return None
 
 
-_CACHED_LAUNCH_KWARGS: tuple[str, dict[str, Any]] | None = None
+_CACHED_LAUNCH_KWARGS: tuple[str, str, dict[str, Any], str] | None = None
 
 
-async def _launch_playwright_browser(p: Any) -> tuple[Any, str]:
-    """Launch Playwright Chromium, falling back to system Chrome or Edge if bundled binary is missing."""
+async def _launch_playwright_browser(p: Any, gpu_mode: str = "auto") -> tuple[Any, str]:
+    """Launch Playwright Chromium with hardware GPU acceleration when available, falling back safely to CPU."""
     global _CACHED_LAUNCH_KWARGS
-    args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
-    if _CACHED_LAUNCH_KWARGS is not None:
-        label, kwargs = _CACHED_LAUNCH_KWARGS
+    profile = build_chromium_launch_profile(gpu_mode)
+    effective_mode = f"{gpu_mode}:{profile['backend']}"
+    if _CACHED_LAUNCH_KWARGS is not None and _CACHED_LAUNCH_KWARGS[0] == effective_mode:
+        _, label, kwargs, _ = _CACHED_LAUNCH_KWARGS
         try:
             browser = await p.chromium.launch(**kwargs)
             return browser, label
         except Exception:
             _CACHED_LAUNCH_KWARGS = None
 
+    gpu_info = profile.get("gpu_info") or {}
+    gpu_desc = f"{gpu_info.get('vendor', 'GPU')} - {gpu_info.get('device_name', 'hardware')}"
+    arg_candidates: list[tuple[str, list[str]]] = []
+    if profile["use_gpu"]:
+        arg_candidates.append((f"GPU:{profile['backend']} ({gpu_desc})", list(profile["args"])))
+    arg_candidates.append(("CPU software rasterizer", list(profile["cpu_fallback_args"])))
+
     last_err: Exception | None = None
-    for attempt_label, kwargs in [
-        ("bundled chromium", {"headless": True, "args": args}),
-        ("system chrome", {"headless": True, "channel": "chrome", "args": args}),
-        ("system msedge", {"headless": True, "channel": "msedge", "args": args}),
-    ]:
-        try:
-            browser = await p.chromium.launch(**kwargs)
-            _CACHED_LAUNCH_KWARGS = (attempt_label, kwargs)
-            return browser, attempt_label
-        except Exception as exc:
-            last_err = exc
+    for accel_label, launch_args in arg_candidates:
+        for engine_label, base_kw in [
+            ("bundled chromium", {"headless": True, "args": launch_args}),
+            ("system chrome", {"headless": True, "channel": "chrome", "args": launch_args}),
+            ("system msedge", {"headless": True, "channel": "msedge", "args": launch_args}),
+        ]:
+            try:
+                browser = await p.chromium.launch(**base_kw)
+                full_label = f"{engine_label} | {accel_label}"
+                _CACHED_LAUNCH_KWARGS = (effective_mode, full_label, base_kw, accel_label)
+                return browser, full_label
+            except Exception as exc:
+                last_err = exc
     raise RuntimeError(f"No headless Chromium/Chrome/Edge browser available: {last_err}")
 
 
@@ -265,11 +278,15 @@ class PlaywrightBrowserCrawler:
         redactor: LogRedactor,
         log_sink: LogSink | None = None,
         source_tool: str = "playwright",
+        max_cpu_percent: int = 90,
+        gpu_mode: str = "auto",
     ) -> None:
         self.scope_guard = scope_guard
         self.redactor = redactor
         self.log_sink = log_sink
         self.source_tool = source_tool
+        self.cpu_governor = CpuGovernor(max_cpu_percent=max_cpu_percent)
+        self.gpu_mode = gpu_mode
 
     async def _log(self, level: str, msg: str) -> None:
         if self.log_sink:
@@ -282,6 +299,7 @@ class PlaywrightBrowserCrawler:
         password: str,
         scope_guard: ScopeGuard,
         redactor: LogRedactor,
+        gpu_mode: str | None = None,
     ) -> dict[str, Any]:
         """Log in via real Chromium UI form fill + submit button click, returning cookies and tokens."""
         if not scope_guard.is_url_in_scope(login_url):
@@ -299,7 +317,7 @@ class PlaywrightBrowserCrawler:
 
         try:
             async with async_playwright() as p:
-                browser, _label = await _launch_playwright_browser(p)
+                browser, _label = await _launch_playwright_browser(p, gpu_mode=gpu_mode or get_settings().AISEC_GPU_MODE)
                 context = await browser.new_context(ignore_https_errors=True, viewport={"width": 1280, "height": 800})
                 page = await context.new_page()
 
@@ -496,8 +514,8 @@ class PlaywrightBrowserCrawler:
         context = None
         try:
             async with async_playwright() as p:
-                browser, launch_label = await _launch_playwright_browser(p)
-                await self._log("INFO", f"Playwright browser crawler started ({launch_label}, max_pages={safe_max_pages}).")
+                browser, launch_label = await _launch_playwright_browser(p, gpu_mode=self.gpu_mode)
+                await self._log("INFO", f"Playwright browser crawler started ({launch_label}, max_pages={safe_max_pages}, cpu_cap={self.cpu_governor.max_cpu_percent}%).")
 
                 context = await browser.new_context(
                     ignore_https_errors=True,
@@ -698,6 +716,7 @@ class PlaywrightBrowserCrawler:
                                 await self._log("INFO", f"[FORM] {method} {action_u} (fields={len(inputs)})")
 
                 while queue and len(visited) < safe_max_pages:
+                    await self.cpu_governor.pace()
                     current_url, depth = queue.popleft()
                     if current_url in visited:
                         continue

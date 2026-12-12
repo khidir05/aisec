@@ -1,0 +1,33 @@
+# Optional GPU passthrough overlay for Playwright Chromium hardware acceleration.
+# Usage:
+#   Intel Iris / Arc / UHD or AMD Radeon (Linux DRI):
+#     docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#
+#   NVIDIA GPUs (with nvidia-container-toolkit installed):
+#     Uncomment the `deploy` block below on `worker` and `backend`.
+
+services:
+  backend:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    environment:
+      AISEC_GPU_MODE: ${AISEC_GPU_MODE:-auto}
+
+  worker:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    environment:
+      AISEC_GPU_MODE: ${AISEC_GPU_MODE:-auto}
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]

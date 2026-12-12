@@ -11,10 +11,19 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, env, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    env,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
 use tempfile::TempDir;
-use tokio::{net::TcpListener, process::Command, time::timeout};
+use tokio::{net::TcpListener, process::Command, sync::Notify, time::timeout};
 use zeroize::Zeroize;
 
 use crate::scanner::{
@@ -28,6 +37,8 @@ struct AppConfig {
     max_k6_duration: u64,
     max_sqlmap_risk: u8,
     max_sqlmap_level: u8,
+    abort_epoch: Arc<AtomicU64>,
+    abort_notify: Arc<Notify>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,6 +48,7 @@ struct K6RunRequest {
     timeout_seconds: u64,
     #[serde(default = "default_true")]
     redact: bool,
+    gomaxprocs: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,22 +140,35 @@ async fn run_k6(
         .arg(&script_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(procs) = req.gomaxprocs {
+        cmd.env("GOMAXPROCS", procs.clamp(1, 64).to_string());
+    }
 
-    let output = match timeout(Duration::from_secs(max_wait), cmd.output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => {
+    let output = tokio::select! {
+        res = timeout(Duration::from_secs(max_wait), cmd.output()) => match res {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return Ok(Json(ExecResponse {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: format!("Failed to spawn k6: {e}"),
+                    summary: Some(json!({})),
+                }))
+            }
+            Err(_) => {
+                return Ok(Json(ExecResponse {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: "k6 execution timed out".to_string(),
+                    summary: Some(json!({})),
+                }))
+            }
+        },
+        _ = cfg.abort_notify.notified() => {
             return Ok(Json(ExecResponse {
                 exit_code: -1,
                 stdout: String::new(),
-                stderr: format!("Failed to spawn k6: {e}"),
-                summary: Some(json!({})),
-            }))
-        }
-        Err(_) => {
-            return Ok(Json(ExecResponse {
-                exit_code: -1,
-                stdout: String::new(),
-                stderr: "k6 execution timed out".to_string(),
+                stderr: "k6 execution aborted by scan cancellation".to_string(),
                 summary: Some(json!({})),
             }))
         }
@@ -220,7 +245,10 @@ async fn run_sqlmap(
     }
 
     let max_wait = req.timeout_seconds.clamp(10, 300);
-    let result = timeout(Duration::from_secs(max_wait), cmd.output()).await;
+    let result = tokio::select! {
+        r = timeout(Duration::from_secs(max_wait), cmd.output()) => Some(r),
+        _ = cfg.abort_notify.notified() => None,
+    };
 
     // Zeroize sensitive buffers immediately after process launch/completion
     if let Some(ref mut c) = req.cookie {
@@ -231,7 +259,7 @@ async fn run_sqlmap(
     }
 
     let resp = match result {
-        Ok(Ok(out)) => {
+        Some(Ok(Ok(out))) => {
             let stdout_raw = String::from_utf8_lossy(&out.stdout);
             let stderr_raw = String::from_utf8_lossy(&out.stderr);
             let safe_stdout = if req.redact {
@@ -251,16 +279,22 @@ async fn run_sqlmap(
                 summary: None,
             }
         }
-        Ok(Err(e)) => ExecResponse {
+        Some(Ok(Err(e))) => ExecResponse {
             exit_code: -1,
             stdout: String::new(),
             stderr: format!("Failed to spawn sqlmap: {e}"),
             summary: None,
         },
-        Err(_) => ExecResponse {
+        Some(Err(_)) => ExecResponse {
             exit_code: -1,
             stdout: String::new(),
             stderr: "sqlmap execution timed out".to_string(),
+            summary: None,
+        },
+        None => ExecResponse {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: "sqlmap execution aborted by scan cancellation".to_string(),
             summary: None,
         },
     };
@@ -277,7 +311,12 @@ async fn discover_endpoint(
     Json(req): Json<DiscoverRequest>,
 ) -> Result<Json<Value>, StatusCode> {
     verify_token(&headers, &cfg.runner_token)?;
-    let res = run_discover(req).await;
+    let res = tokio::select! {
+        r = run_discover(req) => r,
+        _ = cfg.abort_notify.notified() => {
+            return Ok(Json(json!({ "endpoints": [], "findings": [], "errors": ["Discovery aborted by cancellation"] })))
+        }
+    };
     Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
 }
 
@@ -297,8 +336,23 @@ async fn inject_fast_endpoint(
     Json(req): Json<InjectFastRequest>,
 ) -> Result<Json<Value>, StatusCode> {
     verify_token(&headers, &cfg.runner_token)?;
-    let res = run_inject_fast(req).await;
+    let res = tokio::select! {
+        r = run_inject_fast(req) => r,
+        _ = cfg.abort_notify.notified() => {
+            return Ok(Json(json!({ "findings": [], "tested_targets": 0, "probes_sent": 0, "access_logs": [], "errors": ["Fast injection aborted by cancellation"] })))
+        }
+    };
     Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
+async fn control_abort(
+    State(cfg): State<Arc<AppConfig>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    verify_token(&headers, &cfg.runner_token)?;
+    cfg.abort_epoch.fetch_add(1, Ordering::SeqCst);
+    cfg.abort_notify.notify_waiters();
+    Ok(Json(json!({ "status": "aborted" })))
 }
 
 #[tokio::main]
@@ -317,10 +371,13 @@ async fn main() {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1),
+        abort_epoch: Arc::new(AtomicU64::new(0)),
+        abort_notify: Arc::new(Notify::new()),
     });
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/control/abort", post(control_abort))
         .route("/run/k6", post(run_k6))
         .route("/run/sqlmap", post(run_sqlmap))
         .route("/run/inject-fast", post(inject_fast_endpoint))

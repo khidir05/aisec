@@ -234,3 +234,5 @@ class AppSettingsUpdate(BaseModel):
     default_format: ReportFormat | None = None
     default_sections: list[str] | None = None
     redact_sensitive_data: bool | None = None
+    max_cpu_percent: int | None = Field(default=None, ge=25, le=100)
+    gpu_mode: str | None = Field(default=None, pattern="^(auto|gpu|cpu)$")

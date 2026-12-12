@@ -78,8 +78,10 @@ AISEC_RUNNER_TOKEN=${runner_tok}
 AISEC_EPHEMERAL_TTL_SECONDS=1800
 
 AISEC_ALLOW_PRIVATE_TARGETS=true
-AISEC_MAX_K6_VUS=50
-AISEC_MAX_K6_DURATION_SECONDS=60
+AISEC_MAX_CPU_PERCENT=90
+AISEC_GPU_MODE=auto
+AISEC_MAX_K6_VUS=2000
+AISEC_MAX_K6_DURATION_SECONDS=600
 AISEC_MAX_SQLMAP_RISK=1
 AISEC_MAX_SQLMAP_LEVEL=1
 
@@ -107,6 +109,32 @@ EOF
 mkdir -p "$AISEC_DIR"
 cd "$AISEC_DIR"
 
+HOST_CORES="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+CPU_CAP="$(awk -v c="$HOST_CORES" 'BEGIN { v = c * 0.90; if (v < 0.5) v = 0.5; printf "%.2f", v }')"
+cat > "$AISEC_DIR/docker-compose.limits.yml" <<EOF
+services:
+  zap:
+    cpus: ${CPU_CAP}
+  runners:
+    cpus: ${CPU_CAP}
+  backend:
+    cpus: ${CPU_CAP}
+  worker:
+    cpus: ${CPU_CAP}
+EOF
+echo "[INFO] Configured 90% host CPU guardrail: ${CPU_CAP} cores max per heavy service (host=${HOST_CORES} cores)."
+
+COMPOSE_FILES=(-f "$AISEC_DIR/docker-compose.yml" -f "$AISEC_DIR/docker-compose.limits.yml")
+if [ -d /dev/dri ] && ls /dev/dri/renderD* >/dev/null 2>&1; then
+  if [ "$AISEC_INSTALL_MODE" != "dockerfile" ]; then
+    curl -fsSL "$AISEC_RAW_BASE/docker-compose.gpu.yml" -o "$AISEC_DIR/docker-compose.gpu.yml" || true
+  fi
+  if [ -f "$AISEC_DIR/docker-compose.gpu.yml" ]; then
+    COMPOSE_FILES+=(-f "$AISEC_DIR/docker-compose.gpu.yml")
+    echo "[INFO] Detected DRI GPU device (/dev/dri/renderD*); enabling GPU acceleration overlay."
+  fi
+fi
+
 if [ "$AISEC_INSTALL_MODE" = "dockerfile" ]; then
   echo "[INFO] Installing via Dockerfile build in $AISEC_DIR..."
   if ! command -v git >/dev/null 2>&1; then
@@ -126,13 +154,13 @@ if [ "$AISEC_INSTALL_MODE" = "dockerfile" ]; then
     git -C "$AISEC_DIR" pull --ff-only
   fi
   write_env_if_missing "$AISEC_DIR"
-  docker compose up --build -d
+  docker compose "${COMPOSE_FILES[@]}" up --build -d
 else
   echo "[INFO] Installing via Pre-built Docker Images (no source code) in $AISEC_DIR..."
   curl -fsSL "$AISEC_RAW_BASE/docker-compose.dist.yml" -o "$AISEC_DIR/docker-compose.yml"
   write_env_if_missing "$AISEC_DIR"
-  docker compose pull
-  docker compose up -d
+  docker compose "${COMPOSE_FILES[@]}" pull
+  docker compose "${COMPOSE_FILES[@]}" up -d
 fi
 
 echo ""

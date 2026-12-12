@@ -14,6 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import httpx
 
 from app.core.config import get_settings
+from app.core.cpu_guard import CpuGovernor
 from app.core.scope_guard import ScopeGuard
 from app.core.security import LogRedactor
 from app.runners.base_runner import BaseRunner, LogSink, RunnerResult
@@ -99,8 +100,10 @@ def extract_local_inject_vectors(target: dict[str, Any], payload: str) -> list[d
 class SqlmapRunner(BaseRunner):
     tool_name = "sqlmap"
 
-    def __init__(self, redactor: LogRedactor, log_sink: LogSink | None = None) -> None:
+    def __init__(self, redactor: LogRedactor, log_sink: LogSink | None = None, max_cpu_percent: int | None = None) -> None:
         super().__init__(redactor, log_sink)
+        pct = max_cpu_percent if max_cpu_percent is not None else get_settings().AISEC_MAX_CPU_PERCENT
+        self.cpu_governor = CpuGovernor(max_cpu_percent=pct)
 
     async def run(
         self,
@@ -145,6 +148,7 @@ class SqlmapRunner(BaseRunner):
 
         # Stage 2: Deep sqlmap verification (supports GET, POST, PUT, PATCH, DELETE + JSON/form bodies)
         for target in ordered_targets:
+            await self.cpu_governor.pace()
             url = target.get("url", "")
             method = str(target.get("method", "GET")).upper()
             data = target.get("request_body") or None

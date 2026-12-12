@@ -12,6 +12,7 @@ from sqlalchemy import delete, select
 from app.ai.exporters import export_docx_file, export_markdown_file, export_pdf_file
 from app.ai.report_builder import ReportBuilder
 from app.core.auth_exchange import exchange_login_credentials
+from app.core.config import get_settings
 from app.core.events import event_hub
 from app.core.scope_guard import ScopeGuard
 from app.core.security import EphemeralKeyStore, LogRedactor, SecretVault, sanitize_pg_obj, sanitize_pg_text
@@ -122,11 +123,19 @@ class BufferedLogSink:
 async def run_phase_1(scan_id: str) -> None:
     factory = get_session_factory()
     redactor = LogRedactor()
+    cfg_defaults = get_settings()
+    max_cpu_pct = cfg_defaults.AISEC_MAX_CPU_PERCENT
+    gpu_mode = cfg_defaults.AISEC_GPU_MODE
 
     async with factory() as db:
         app_cfg = await db.get(AppSettings, 1)
-        if app_cfg and app_cfg.redact_sensitive_data is not None:
-            redactor.enabled = bool(app_cfg.redact_sensitive_data)
+        if app_cfg:
+            if app_cfg.redact_sensitive_data is not None:
+                redactor.enabled = bool(app_cfg.redact_sensitive_data)
+            if app_cfg.max_cpu_percent is not None:
+                max_cpu_pct = int(app_cfg.max_cpu_percent)
+            if app_cfg.gpu_mode:
+                gpu_mode = app_cfg.gpu_mode
 
         job = await db.get(ScanJob, scan_id)
         if not job:
@@ -154,7 +163,7 @@ async def run_phase_1(scan_id: str) -> None:
         errors: list[str] = []
 
         if scan_cfg.get("enable_zap", True):
-            zap = ZapRunner(redactor=redactor, log_sink=log_sink)
+            zap = ZapRunner(redactor=redactor, log_sink=log_sink, max_cpu_percent=max_cpu_pct, gpu_mode=gpu_mode)
             zap_res = await zap.run_discovery(
                 scope_guard=scope_guard,
                 enable_ajax_spider=scan_cfg.get("enable_ajax_spider", True),
@@ -299,11 +308,19 @@ async def run_phase_2(scan_id: str) -> None:
     factory = get_session_factory()
     redactor = LogRedactor()
     secret_mode = "NONE"
+    cfg_defaults = get_settings()
+    max_cpu_pct = cfg_defaults.AISEC_MAX_CPU_PERCENT
+    gpu_mode = cfg_defaults.AISEC_GPU_MODE
 
     async with factory() as db:
         app_cfg = await db.get(AppSettings, 1)
-        if app_cfg and app_cfg.redact_sensitive_data is not None:
-            redactor.enabled = bool(app_cfg.redact_sensitive_data)
+        if app_cfg:
+            if app_cfg.redact_sensitive_data is not None:
+                redactor.enabled = bool(app_cfg.redact_sensitive_data)
+            if app_cfg.max_cpu_percent is not None:
+                max_cpu_pct = int(app_cfg.max_cpu_percent)
+            if app_cfg.gpu_mode:
+                gpu_mode = app_cfg.gpu_mode
 
         job = await db.get(ScanJob, scan_id)
         if not job or job.state == ScanState.CANCELLED.value:
@@ -386,6 +403,7 @@ async def run_phase_2(scan_id: str) -> None:
                     password=str(creds["password"]),
                     scope_guard=scope_guard,
                     redactor=redactor,
+                    gpu_mode=gpu_mode,
                 )
                 if bl_res.get("ok"):
                     creds = dict(creds)
@@ -431,7 +449,7 @@ async def run_phase_2(scan_id: str) -> None:
         all_metrics: list[dict[str, Any]] = []
 
         if scan_cfg.get("enable_zap", True):
-            zap = ZapRunner(redactor=redactor, log_sink=log_sink)
+            zap = ZapRunner(redactor=redactor, log_sink=log_sink, max_cpu_percent=max_cpu_pct, gpu_mode=gpu_mode)
             known_urls = [str(ep.get("url")) for ep in all_endpoints if ep.get("url")]
             if browser_landed_url and scope_guard.is_url_in_scope(browser_landed_url):
                 known_urls.insert(0, browser_landed_url)
@@ -515,7 +533,7 @@ async def run_phase_2(scan_id: str) -> None:
         )
 
         if scan_cfg.get("enable_sqlmap", True):
-            sqlmap = SqlmapRunner(redactor=redactor, log_sink=log_sink)
+            sqlmap = SqlmapRunner(redactor=redactor, log_sink=log_sink, max_cpu_percent=max_cpu_pct)
             sql_res = await sqlmap.run(
                 scope_guard=scope_guard,
                 targets=sqlmap_targets,
@@ -538,6 +556,7 @@ async def run_phase_2(scan_id: str) -> None:
                 duration_seconds=int(scan_cfg.get("k6_duration_seconds", 15)),
                 auth_headers=auth_headers,
                 steps=int(scan_cfg.get("k6_steps", 5)),
+                max_cpu_percent=max_cpu_pct,
             )
             all_findings.extend(k6_res.findings)
             all_metrics.extend(k6_res.metrics)

@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 from app.core.config import get_settings
+from app.core.cpu_guard import CpuGovernor
 from app.core.scope_guard import ScopeGuard
 from app.core.security import LogRedactor
 from app.runners.base_runner import BaseRunner, LogSink, RunnerResult
@@ -31,11 +32,40 @@ def _map_zap_risk(risk_desc: str | int | None) -> str:
 class ZapRunner(BaseRunner):
     tool_name = "zap"
 
-    def __init__(self, redactor: LogRedactor, log_sink: LogSink | None = None) -> None:
+    def __init__(
+        self,
+        redactor: LogRedactor,
+        log_sink: LogSink | None = None,
+        max_cpu_percent: int | None = None,
+        gpu_mode: str | None = None,
+    ) -> None:
         super().__init__(redactor, log_sink)
         settings = get_settings()
         self.base_url = settings.ZAP_API_URL.rstrip("/")
         self.api_key = settings.ZAP_API_KEY
+        self.max_cpu_percent = max_cpu_percent if max_cpu_percent is not None else settings.AISEC_MAX_CPU_PERCENT
+        self.gpu_mode = gpu_mode or settings.AISEC_GPU_MODE
+        self.cpu_governor = CpuGovernor(max_cpu_percent=self.max_cpu_percent)
+
+    async def stop_all_scans(self, client: httpx.AsyncClient | None = None) -> None:
+        """Best-effort abort of all active OWASP ZAP spiders and active scans."""
+        async def _abort(cli: httpx.AsyncClient) -> None:
+            for path in (
+                "/JSON/spider/action/stopAllScans/",
+                "/JSON/ajaxSpider/action/stop/",
+                "/JSON/ascan/action/stopAllScans/",
+            ):
+                try:
+                    query = {"apikey": self.api_key} if self.api_key else {}
+                    await cli.get(f"{self.base_url}{path}", params=query, timeout=2.0)
+                except Exception:
+                    pass
+
+        if client is not None:
+            await _abort(client)
+        else:
+            async with httpx.AsyncClient(timeout=2.5) as tmp_client:
+                await _abort(tmp_client)
 
     async def _zap_get(self, client: httpx.AsyncClient, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         query = dict(params or {})
@@ -60,7 +90,23 @@ class ZapRunner(BaseRunner):
 
     async def _poll_status(self, client: httpx.AsyncClient, view_path: str, scan_id: str, timeout_s: int = 180) -> None:
         deadline = time.monotonic() + timeout_s
+        paused = False
         while time.monotonic() < deadline:
+            if self.cpu_governor.is_over_budget():
+                if not paused and "ascan" in view_path:
+                    try:
+                        await self._zap_get(client, "/JSON/ascan/action/pauseAllScans/")
+                        paused = True
+                    except Exception:
+                        pass
+                await self.cpu_governor.pace(max_wait_cycles=2)
+            elif paused and "ascan" in view_path:
+                try:
+                    await self._zap_get(client, "/JSON/ascan/action/resumeAllScans/")
+                    paused = False
+                except Exception:
+                    pass
+
             data = await self._zap_get(client, view_path, {"scanId": scan_id})
             status = int(data.get("status", "100"))
             if status >= 100:
@@ -241,6 +287,8 @@ class ZapRunner(BaseRunner):
             redactor=self.redactor,
             log_sink=self._log_sink,
             source_tool="playwright",
+            max_cpu_percent=self.max_cpu_percent,
+            gpu_mode=self.gpu_mode,
         )
         b_res = await browser.crawl(
             seed_urls=seed_urls,
@@ -285,7 +333,7 @@ class ZapRunner(BaseRunner):
 
                     # Supplement ZAP with deep JS/sitemap/robots/redirect crawler and seed discovered URLs into ZAP
                     if enable_deep_crawl:
-                        crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap")
+                        crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap", max_cpu_percent=self.max_cpu_percent)
                         deep_res = await crawler.crawl(
                             seed_urls=[target],
                             max_pages=max_pages,
@@ -335,6 +383,9 @@ class ZapRunner(BaseRunner):
 
                     result.findings.extend(await self._fetch_all_zap_alerts(client, target, scope_guard, max_items=2000))
                     return result
+                except asyncio.CancelledError:
+                    await self.stop_all_scans(client)
+                    raise
                 except Exception as exc:
                     await self.emit_log("WARN", f"ZAP daemon error ({exc}); falling back to deep HTTP + Playwright discovery.")
             else:
@@ -405,7 +456,7 @@ class ZapRunner(BaseRunner):
                     if auth_headers:
                         await self.emit_log("INFO", "Re-crawling target with authenticated session to discover post-login URLs...")
                         if enable_deep_crawl:
-                            crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap")
+                            crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap", max_cpu_percent=self.max_cpu_percent)
                             seeds = list(dict.fromkeys([target, *(seed_urls or [])]))
                             auth_res = await crawler.crawl(
                                 seed_urls=seeds,
@@ -437,7 +488,17 @@ class ZapRunner(BaseRunner):
                                     pass
                         await self._run_zap_spiders(client, target, enable_ajax_spider=enable_ajax_spider, max_depth=max_depth)
 
-                    await self.emit_log("INFO", f"Starting OWASP ZAP Active Scan on {target}...")
+                    await self.emit_log("INFO", f"Starting OWASP ZAP Active Scan on {target} (CPU cap {self.max_cpu_percent}%)...")
+                    try:
+                        await self._zap_get(
+                            client,
+                            "/JSON/ascan/action/setOptionThreadPerHost/",
+                            {"Integer": max(1, self.cpu_governor.max_workers())},
+                        )
+                        if self.max_cpu_percent < 95:
+                            await self._zap_get(client, "/JSON/ascan/action/setOptionDelayInMs/", {"Integer": 25})
+                    except Exception:
+                        pass
                     ascan = await self._zap_get(client, "/JSON/ascan/action/scan/", {"url": target, "recurse": "true"})
                     ascan_id = str(ascan.get("scan", "0"))
                     await self._poll_status(client, "/JSON/ascan/view/status/", ascan_id, timeout_s=240)
@@ -460,6 +521,9 @@ class ZapRunner(BaseRunner):
 
                     result.findings.extend(await self._fetch_all_zap_alerts(client, target, scope_guard, max_items=2000))
                     return result
+                except asyncio.CancelledError:
+                    await self.stop_all_scans(client)
+                    raise
                 except Exception as exc:
                     await self.emit_log("WARN", f"ZAP Active Scan error ({exc}); continuing with deep lightweight checks.")
                 finally:
@@ -496,7 +560,7 @@ class ZapRunner(BaseRunner):
                             extra_tags=["phase2_auth_check", "browser_crawl"],
                         )
                         if newly_discovered:
-                            crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap")
+                            crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap", max_cpu_percent=self.max_cpu_percent)
                             probe_res = RunnerResult(source_tool="zap")
                             for nu in newly_discovered:
                                 probe_res.endpoints.append({"method": "GET", "url": nu})
@@ -505,7 +569,7 @@ class ZapRunner(BaseRunner):
                             result.findings.extend(probe_res.findings)
                 else:
                     await self.emit_log("INFO", "Running lightweight active reflection & security verification on discovered URLs (ZAP daemon offline).")
-                    crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap")
+                    crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap", max_cpu_percent=self.max_cpu_percent)
                     seeds = list(dict.fromkeys([target, *(seed_urls or [])]))
                     if len(seeds) <= 1 and enable_deep_crawl:
                         await self._lightweight_discovery(
@@ -577,7 +641,7 @@ class ZapRunner(BaseRunner):
                             ep_ms = ep.get("latency_ms", 0)
                             await self.emit_log("INFO", f"[CRAWL] {ep_method} {ep_status} {ep_url} ({ep_ms}ms)")
                         if enable_active_probes and result.endpoints:
-                            crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap")
+                            crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap", max_cpu_percent=self.max_cpu_percent)
                             async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, headers=auth_headers or {}) as probe_client:
                                 await crawler._run_lightweight_active_probes(probe_client, result)
                         return
@@ -585,7 +649,7 @@ class ZapRunner(BaseRunner):
                 await self.emit_log("WARN", f"Rust runner discovery unavailable ({exc}); using Python deep crawler.")
 
         effective_max_pages = max_pages if enable_deep_crawl else 1
-        crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap")
+        crawler = DeepCrawler(scope_guard=scope_guard, redactor=self.redactor, log_sink=self._log_sink, source_tool="zap", max_cpu_percent=self.max_cpu_percent)
         crawl_res = await crawler.crawl(
             seed_urls=seed_urls or [scope_guard.target_url],
             auth_headers=auth_headers,

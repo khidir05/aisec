@@ -1344,7 +1344,7 @@ async def test_k6_step_ramp_and_breaking_point_reporting(monkeypatch):
 
     runner = K6Runner(redactor=LogRedactor())
 
-    async def fake_execute(mode, service_url, runner_token, script_js, timeout_seconds, stages=None):
+    async def fake_execute(mode, service_url, runner_token, script_js, timeout_seconds, stages=None, gomaxprocs=None):
         return {
             "exit_code": 99,
             "stdout": "thresholds failed at step 18",
@@ -1598,3 +1598,99 @@ async def test_cancel_scan_stops_running_task_cleanly():
     await asyncio.wait_for(runner_task, timeout=2.0)
     clear_local_cancel_flag(scan_id)
     assert cancelled_cleaned_up is True
+
+
+def test_cpu_governor_90_percent_and_gpu_profile(monkeypatch):
+    """Verify CpuGovernor respects 90% ceiling and gpu_accel builds Intel/NVIDIA/AMD profiles safely."""
+    from app.core import gpu_accel
+    from app.core.cpu_guard import CpuGovernor
+
+    monkeypatch.setattr("os.cpu_count", lambda: 8)
+    gov = CpuGovernor(max_cpu_percent=90)
+    assert gov.max_workers() == 7
+    assert gov.clamp_concurrency(requested=20) == 14
+
+    intel_hw = {
+        "available": True,
+        "vendor": "Intel",
+        "device_name": "Intel(R) Iris(R) Xe Graphics",
+        "dri_render_nodes": ["/dev/dri/renderD128"],
+        "nvidia_nodes": [],
+    }
+    monkeypatch.setattr(gpu_accel, "detect_gpu_hardware", lambda refresh=False: dict(intel_hw))
+
+    auto_profile = gpu_accel.build_chromium_launch_profile("auto")
+    assert auto_profile["use_gpu"] is True
+    assert "--disable-gpu" not in auto_profile["args"]
+    assert "--disable-gpu" in auto_profile["cpu_fallback_args"]
+
+    cpu_profile = gpu_accel.build_chromium_launch_profile("cpu")
+    assert cpu_profile["use_gpu"] is False
+    assert "--disable-gpu" in cpu_profile["args"]
+
+
+@pytest.mark.asyncio
+async def test_zap_stop_all_scans_invokes_spider_ajax_and_ascan():
+    """Verify ZapRunner.stop_all_scans calls ZAP stop APIs for spider, ajaxSpider, and ascan."""
+    from app.core.security import LogRedactor
+    from app.runners.zap_runner import ZapRunner
+
+    called_urls: list[str] = []
+
+    class FakeClient:
+        async def get(self, url, params=None, timeout=2.0):
+            called_urls.append(url)
+            return None
+
+    runner = ZapRunner(redactor=LogRedactor(), max_cpu_percent=90)
+    await runner.stop_all_scans(client=FakeClient())  # type: ignore[arg-type]
+
+    assert any(u.endswith("/JSON/spider/action/stopAllScans/") for u in called_urls)
+    assert any(u.endswith("/JSON/ajaxSpider/action/stop/") for u in called_urls)
+    assert any(u.endswith("/JSON/ascan/action/stopAllScans/") for u in called_urls)
+
+
+@pytest.mark.asyncio
+async def test_system_resources_and_settings_cpu_gpu_roundtrip(tmp_path):
+    """Verify /api/system/resources and PUT /api/settings persist max_cpu_percent and gpu_mode."""
+    import httpx
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.db.session import Base
+    from app.main import app, get_db
+
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/resources_test.db", future=True)
+    test_session_maker = async_sessionmaker(test_engine, expire_on_commit=False)
+
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async def override_get_db():
+        async with test_session_maker() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            res = await client.get("/api/system/resources")
+            assert res.status_code == 200
+            body = res.json()
+            assert body["max_cpu_percent"] == 90
+            assert body["gpu_mode"] == "auto"
+            assert body["cpu_count"] >= 1
+            assert "gpu" in body and "available" in body["gpu"]
+
+            upd = await client.put("/api/settings", json={"max_cpu_percent": 80, "gpu_mode": "gpu"})
+            assert upd.status_code == 200
+            upd_body = upd.json()
+            assert upd_body["max_cpu_percent"] == 80
+            assert upd_body["gpu_mode"] == "gpu"
+
+            res2 = await client.get("/api/system/resources")
+            assert res2.status_code == 200
+            assert res2.json()["max_cpu_percent"] == 80
+            assert res2.json()["gpu_mode"] == "gpu"
+    finally:
+        app.dependency_overrides.clear()
+        await test_engine.dispose()
+
