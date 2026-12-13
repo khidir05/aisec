@@ -378,9 +378,11 @@ class SqlmapRunner(BaseRunner):
 
         if mode == "local":
             tmp_dir = Path(tempfile.mkdtemp(prefix="aisec_sqlmap_local_"))
+            opt_sqlmap = Path("/opt/sqlmap/sqlmap.py")
+            sqlmap_exec = ["python3", str(opt_sqlmap)] if opt_sqlmap.exists() else ["sqlmap"]
             try:
                 cmd = [
-                    "sqlmap",
+                    *sqlmap_exec,
                     "-u",
                     payload["target_url"],
                     "--batch",

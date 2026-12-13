@@ -208,7 +208,13 @@ async fn run_sqlmap(
         secrets.push(c.clone());
     }
 
-    let mut cmd = Command::new("sqlmap");
+    let mut cmd = if std::path::Path::new("/opt/sqlmap/sqlmap.py").exists() {
+        let mut c = Command::new("python3");
+        c.arg("/opt/sqlmap/sqlmap.py");
+        c
+    } else {
+        Command::new("sqlmap")
+    };
     cmd.kill_on_drop(true)
         .arg("-u")
         .arg(&req.target_url)

@@ -533,7 +533,7 @@ class PlaywrightBrowserCrawler:
 
                 async def route_handler(route: Any) -> None:
                     req = route.request
-                    if req.resource_type in {"image", "media", "font"}:
+                    if req.resource_type in {"image", "media", "font", "manifest"} or is_skippable_static_url(req.url):
                         await route.abort()
                         return
                     if auth_headers and self.scope_guard.is_url_in_scope(req.url):
@@ -730,6 +730,10 @@ class PlaywrightBrowserCrawler:
                         except Exception:
                             pass
                     except Exception as exc:
+                        err_str = str(exc)
+                        if "download is starting" in err_str.lower():
+                            await self._log("INFO", f"[SKIP] {current_url} triggered a non-HTML file download.")
+                            continue
                         result.errors.append(f"Browser navigation failed on {current_url}: {exc}")
                         await self._log("WARN", f"[PAGE] navigation failed on {current_url}: {exc}")
                         continue

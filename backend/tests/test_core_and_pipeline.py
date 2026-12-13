@@ -1694,3 +1694,71 @@ async def test_system_resources_and_settings_cpu_gpu_roundtrip(tmp_path):
         app.dependency_overrides.clear()
         await test_engine.dispose()
 
+
+@pytest.mark.asyncio
+async def test_manifest_download_skip_and_infra_telemetry_exclusion():
+    """Verify .webmanifest / download triggers don't pollute browser errors and /cdn-cgi/ is skipped by LogicRouter."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from app.core.scope_guard import ScopeGuard
+    from app.core.security import LogRedactor
+    from app.orchestrator.logic_router import EndpointCandidate, LogicRouter
+    from app.runners.browser_crawler import PlaywrightBrowserCrawler
+    from app.runners.crawler import is_skippable_static_url
+
+    assert is_skippable_static_url("https://example.com/manifest.webmanifest") is True
+
+    guard = ScopeGuard(target_url="https://example.com", authorization_confirmed=True)
+    router = LogicRouter(guard)
+    assert router.is_get_data_candidate(
+        EndpointCandidate(
+            method="POST",
+            url="https://example.com/cdn-cgi/rum?req=1",
+            request_body='{"memory":{}}',
+        )
+    ) is False
+
+    class DownloadHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(
+                    b'<html><head><link rel="manifest" href="/manifest.webmanifest"></head>'
+                    b'<body><a href="/export-bin">Download</a></body></html>'
+                )
+            elif self.path == "/manifest.webmanifest":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.end_headers()
+                self.wfile.write(b'{"name":"demo"}')
+            elif self.path == "/export-bin":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", 'attachment; filename="data.bin"')
+                self.end_headers()
+                self.wfile.write(b"\x00\x01\x02")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), DownloadHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        local_guard = ScopeGuard(target_url=f"http://127.0.0.1:{port}", authorization_confirmed=True)
+        crawler = PlaywrightBrowserCrawler(scope_guard=local_guard, redactor=LogRedactor())
+        res = await crawler.crawl(seed_urls=[f"http://127.0.0.1:{port}/", f"http://127.0.0.1:{port}/manifest.webmanifest"], max_pages=10)
+        assert not any("Download is starting" in err for err in res.errors)
+        assert not any("manifest.webmanifest" in err for err in res.errors)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+

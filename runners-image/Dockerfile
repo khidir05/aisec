@@ -30,8 +30,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
     chmod +x /usr/local/bin/k6 && \
     rm -rf /tmp/k6*
 
-# Install sqlmap
-RUN git clone --depth 1 https://github.com/sqlmapproject/sqlmap.git /opt/sqlmap && \
+# Install sqlmap and ensure `python` resolves to `python3` for sqlmap's env shebang
+RUN ln -sf /usr/bin/python3 /usr/bin/python && \
+    git clone --depth 1 https://github.com/sqlmapproject/sqlmap.git /opt/sqlmap && \
     ln -s /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap && \
     chmod +x /opt/sqlmap/sqlmap.py
 

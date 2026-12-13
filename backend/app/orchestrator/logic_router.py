@@ -25,7 +25,12 @@ STATIC_EXTENSIONS = {
     ".ttf",
     ".eot",
     ".map",
+    ".webmanifest",
+    ".manifest",
+    ".wasm",
 }
+
+INFRA_TELEMETRY_PREFIXES = ("/cdn-cgi/",)
 
 DATA_PATH_HINTS = ("/api/", "/rest/", "/search", "/list", "/items", "/products", "/users", "/records", "/query", "/data")
 AUTH_PATH_HINTS = ("/login", "/signin", "/auth", "/oauth", "/sso", "/session", "/token")
@@ -69,6 +74,8 @@ class LogicRouter:
         query_params = parse_qs(parsed.query, keep_blank_values=True)
         method = endpoint.method.upper()
         path_lower = parsed.path.lower()
+        if any(path_lower.startswith(prefix) for prefix in INFRA_TELEMETRY_PREFIXES):
+            return False
         segments = [seg for seg in parsed.path.split("/") if seg]
         has_id_segment = len(segments) >= 2 and bool(ID_SEGMENT_RE.match(segments[-1]))
 

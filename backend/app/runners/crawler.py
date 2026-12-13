@@ -59,6 +59,21 @@ SKIP_CRAWL_EXTENSIONS = frozenset(
         ".scss",
         ".less",
         ".map",
+        ".webmanifest",
+        ".manifest",
+        ".wasm",
+        ".apk",
+        ".ipa",
+        ".deb",
+        ".rpm",
+        ".msi",
+        ".csv",
+        ".xls",
+        ".xlsx",
+        ".doc",
+        ".docx",
+        ".ppt",
+        ".pptx",
     }
 )
 
