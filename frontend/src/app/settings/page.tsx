@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { api, getAdminToken, setAdminToken } from "@/lib/api";
 import { AiModelSelector } from "@/components/AiModelSelector";
+import { LocalAiTerminal } from "@/components/LocalAiTerminal";
 import type { LocalAiStatusData, ProjectCredentialItem, ProjectItem, ReportFormat, SystemResourcesData } from "@/lib/types";
 
 export default function SettingsPage() {
@@ -19,6 +20,7 @@ export default function SettingsPage() {
   const [localAiStatus, setLocalAiStatus] = useState<LocalAiStatusData | null>(null);
   const [localAiBusy, setLocalAiBusy] = useState(false);
   const [localAiNotice, setLocalAiNotice] = useState<string | null>(null);
+  const [showNoListedTerminal, setShowNoListedTerminal] = useState(false);
   const [adminToken, setAdminTokenInput] = useState("");
   const [loadingSettings, setLoadingSettings] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -80,6 +82,12 @@ export default function SettingsPage() {
 
   useEffect(() => {
     setAdminTokenInput(getAdminToken());
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("no_listed") === "1") {
+        setShowNoListedTerminal(true);
+      }
+    }
     loadData();
   }, []);
 
@@ -197,24 +205,37 @@ export default function SettingsPage() {
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-base font-bold">Default AI Endpoint &amp; Local AI Configuration</h2>
-          <button
-            type="button"
-            disabled={localAiBusy}
-            onClick={async () => {
-              setLocalAiBusy(true);
-              setLocalAiNotice(null);
-              try {
-                setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
-              } catch (err) {
-                setLocalAiNotice(err instanceof Error ? err.message : "Failed to detect local AI runtime.");
-              } finally {
-                setLocalAiBusy(false);
-              }
-            }}
-            className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-          >
-            {localAiBusy ? "Detecting..." : "Detect Local AI"}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowNoListedTerminal((prev) => !prev)}
+              className={`rounded border px-2.5 py-1 text-xs font-semibold ${
+                showNoListedTerminal
+                  ? "border-red-700 bg-accent text-white hover:bg-accent-hover"
+                  : "border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              }`}
+            >
+              No Listed (Terminal)
+            </button>
+            <button
+              type="button"
+              disabled={localAiBusy}
+              onClick={async () => {
+                setLocalAiBusy(true);
+                setLocalAiNotice(null);
+                try {
+                  setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
+                } catch (err) {
+                  setLocalAiNotice(err instanceof Error ? err.message : "Failed to detect local AI runtime.");
+                } finally {
+                  setLocalAiBusy(false);
+                }
+              }}
+              className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+            >
+              {localAiBusy ? "Detecting..." : "Detect Local AI"}
+            </button>
+          </div>
         </div>
 
         {/* Local AI / Ollama Runtime Card */}
@@ -351,6 +372,7 @@ export default function SettingsPage() {
               } catch {}
             }}
             allowPull={true}
+            onOpenNoListed={() => setShowNoListedTerminal(true)}
           />
           <label className="block text-xs font-medium">
             API Key {hasApiKey ? "(Stored encrypted; enter new value to replace)" : "(Optional for local endpoint)"}
@@ -387,6 +409,17 @@ export default function SettingsPage() {
             </label>
           </div>
         </div>
+
+        {showNoListedTerminal && (
+          <LocalAiTerminal
+            onClose={() => setShowNoListedTerminal(false)}
+            onAiChanged={async () => {
+              try {
+                setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
+              } catch {}
+            }}
+          />
+        )}
 
         <label className="block text-xs font-medium">
           Optional Backend Admin Token (only if AISEC_ADMIN_TOKEN is set on server)

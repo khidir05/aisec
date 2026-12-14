@@ -241,3 +241,7 @@ class AppSettingsUpdate(BaseModel):
 class LocalAiPullRequest(BaseModel):
     model: str = Field(min_length=1, max_length=120)
     base_url: str | None = None
+
+
+class TerminalExecRequest(BaseModel):
+    command: str = Field(min_length=1, max_length=2000)

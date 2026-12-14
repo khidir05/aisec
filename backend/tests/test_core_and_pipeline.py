@@ -1977,5 +1977,37 @@ async def test_local_ai_probe_catalog_and_pull_validation(tmp_path):
         srv.server_close()
 
 
+@pytest.mark.asyncio
+async def test_local_ai_terminal_exec_status_clear_and_disable_guard(monkeypatch):
+    """Verify No Listed interactive terminal API executes commands, streams output, clears, and obeys kill-switch."""
+    import httpx
+    from app.core.config import get_settings
+    from app.main import app
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        cl = await client.post("/api/ai/local/terminal/clear")
+        assert cl.status_code == 200
+
+        ex = await client.post("/api/ai/local/terminal/exec", json={"command": "echo AISEC_TERM_HELLO"})
+        assert ex.status_code == 200
+
+        st_data = {}
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            st = await client.get("/api/ai/local/terminal/status")
+            assert st.status_code == 200
+            st_data = st.json()
+            if not st_data["running"]:
+                break
+        assert st_data["running"] is False
+        assert st_data["exit_code"] == 0
+        assert "AISEC_TERM_HELLO" in st_data["output"]
+
+        monkeypatch.setattr(get_settings(), "AISEC_ENABLE_WEB_TERMINAL", False)
+        blocked = await client.post("/api/ai/local/terminal/exec", json={"command": "echo blocked"})
+        assert blocked.status_code == 403
+
+
+
 
 

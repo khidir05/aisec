@@ -4,6 +4,7 @@ import type {
   LocalAiInstallState,
   LocalAiPullState,
   LocalAiStatusData,
+  LocalAiTerminalStatus,
   PretestReportConfig,
   ProjectCredentialItem,
   ProjectItem,
@@ -202,6 +203,16 @@ export const api = {
       install_state?: LocalAiInstallState;
       ollama?: LocalAiStatusData["ollama"];
     }>(`/api/ai/local/install${baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : ""}`, { method: "POST" }),
+  getTerminalStatus: () => apiFetch<LocalAiTerminalStatus>("/api/ai/local/terminal/status"),
+  execTerminalCommand: (command: string) =>
+    apiFetch<LocalAiTerminalStatus>("/api/ai/local/terminal/exec", {
+      method: "POST",
+      body: JSON.stringify({ command }),
+    }),
+  stopTerminalCommand: () =>
+    apiFetch<LocalAiTerminalStatus>("/api/ai/local/terminal/stop", { method: "POST" }),
+  clearTerminalOutput: () =>
+    apiFetch<LocalAiTerminalStatus>("/api/ai/local/terminal/clear", { method: "POST" }),
   getProxyStatus: () =>
     apiFetch<{ online: boolean; proxy_port: number; detail: unknown }>("/api/proxy/status"),
   clearProxyTraffic: () =>

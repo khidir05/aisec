@@ -19,7 +19,16 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.provider import AIProvider
-from app.core.ai_local import get_pull_status, install_or_start_ollama, probe_local_ai, start_ollama_pull
+from app.core.ai_local import (
+    clear_terminal_output,
+    exec_terminal_command,
+    get_pull_status,
+    get_terminal_status,
+    install_or_start_ollama,
+    probe_local_ai,
+    start_ollama_pull,
+    stop_terminal_command,
+)
 from app.core.config import get_settings
 from app.core.cpu_guard import CpuGovernor, sample_system_cpu_percent
 from app.core.events import event_hub
@@ -41,6 +50,7 @@ from app.schemas.finding import (
     ReplayRequestPayload,
     SecretMode,
     StartScanRequest,
+    TerminalExecRequest,
 )
 from app.worker import dispatch_phase_1, dispatch_phase_2
 
@@ -689,6 +699,34 @@ async def install_local_ai_runtime(base_url: str | None = None, db: AsyncSession
         row = await db.get(AppSettings, 1)
         effective_url = row.ai_base_url if row and row.ai_base_url else settings.AI_DEFAULT_BASE_URL
     return await install_or_start_ollama(effective_url)
+
+
+@app.get("/api/ai/local/terminal/status")
+async def local_ai_terminal_status() -> dict[str, Any]:
+    return get_terminal_status(enabled=get_settings().AISEC_ENABLE_WEB_TERMINAL)
+
+
+@app.post("/api/ai/local/terminal/exec")
+async def local_ai_terminal_exec(req: TerminalExecRequest) -> dict[str, Any]:
+    enabled = get_settings().AISEC_ENABLE_WEB_TERMINAL
+    try:
+        return await exec_terminal_command(req.command, enabled=enabled)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/ai/local/terminal/stop")
+async def local_ai_terminal_stop() -> dict[str, Any]:
+    return await stop_terminal_command(enabled=get_settings().AISEC_ENABLE_WEB_TERMINAL)
+
+
+@app.post("/api/ai/local/terminal/clear")
+async def local_ai_terminal_clear() -> dict[str, Any]:
+    return clear_terminal_output(enabled=get_settings().AISEC_ENABLE_WEB_TERMINAL)
 
 
 # ---------------------------------------------------------------------------

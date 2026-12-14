@@ -486,3 +486,191 @@ async def install_or_start_ollama(configured_base_url: str = "") -> dict[str, An
 
     _INSTALL_TASK = asyncio.create_task(_install_worker())
     return {"ok": True, "action": "installing", "install_state": dict(_INSTALL_STATE)}
+
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+
+_TERM_LOCK = asyncio.Lock()
+_TERM_PROC: asyncio.subprocess.Process | None = None
+_TERM_TASK: asyncio.Task[None] | None = None
+_TERM_STATE: dict[str, Any] = {
+    "running": False,
+    "cwd": str(Path.home() if Path.home().exists() else Path.cwd()),
+    "last_command": None,
+    "exit_code": None,
+    "output": "",
+    "started_at": None,
+    "finished_at": None,
+}
+
+
+def _clean_terminal_chunk(raw: str) -> str:
+    no_ansi = ANSI_ESCAPE_RE.sub("", raw or "")
+    return no_ansi.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _append_term_output(chunk: str) -> None:
+    cleaned = _clean_terminal_chunk(chunk)
+    if not cleaned:
+        return
+    combined = f"{_TERM_STATE['output']}{cleaned}"
+    if len(combined) > 96_000:
+        combined = combined[-96_000:]
+    _TERM_STATE["output"] = combined
+
+
+def _detect_shell_name() -> str:
+    if sys.platform == "win32":
+        return "powershell"
+    return "bash" if Path("/bin/bash").exists() else "sh"
+
+
+def get_terminal_status(enabled: bool = True) -> dict[str, Any]:
+    return {
+        **dict(_TERM_STATE),
+        "enabled": enabled,
+        "in_docker": Path("/.dockerenv").exists(),
+        "platform": sys.platform,
+        "shell": _detect_shell_name(),
+    }
+
+
+def clear_terminal_output(enabled: bool = True) -> dict[str, Any]:
+    _TERM_STATE["output"] = ""
+    return get_terminal_status(enabled=enabled)
+
+
+async def stop_terminal_command(enabled: bool = True) -> dict[str, Any]:
+    global _TERM_PROC
+    proc = _TERM_PROC
+    if proc is not None and proc.returncode is None:
+        try:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+        except Exception:
+            pass
+        _append_term_output("\n[Process stopped by user]\n")
+        _TERM_STATE.update(
+            {
+                "running": False,
+                "exit_code": proc.returncode if proc.returncode is not None else -15,
+                "finished_at": _utc_now_iso(),
+            }
+        )
+    return get_terminal_status(enabled=enabled)
+
+
+async def exec_terminal_command(command: str, enabled: bool = True) -> dict[str, Any]:
+    """Execute a shell command in the Local AI setup terminal and stream stdout/stderr."""
+    global _TERM_PROC, _TERM_TASK
+    if not enabled:
+        raise PermissionError("Web terminal is disabled (AISEC_ENABLE_WEB_TERMINAL=false).")
+
+    raw_cmd = (command or "").strip()
+    if not raw_cmd:
+        raise ValueError("Command cannot be empty.")
+
+    async with _TERM_LOCK:
+        if _TERM_STATE.get("running"):
+            raise RuntimeError("Another command is still running. Click Stop before running a new command.")
+
+        if raw_cmd == "clear" or raw_cmd == "cls":
+            _TERM_STATE["output"] = ""
+            return get_terminal_status(enabled=enabled)
+
+        # Handle standalone `cd <path>` persistently across commands
+        cd_match = re.match(r"^cd(?:\s+(.+))?$", raw_cmd)
+        if cd_match and not any(op in raw_cmd for op in ("&&", "||", ";", "|")):
+            target_raw = (cd_match.group(1) or "").strip().strip('"').strip("'")
+            target_path = Path.home() if not target_raw or target_raw == "~" else (Path(_TERM_STATE["cwd"]) / target_raw).resolve()
+            _append_term_output(f"\n$ {raw_cmd}\n")
+            if target_path.is_dir():
+                _TERM_STATE["cwd"] = str(target_path)
+                _TERM_STATE["last_command"] = raw_cmd
+                _TERM_STATE["exit_code"] = 0
+                _TERM_STATE["finished_at"] = _utc_now_iso()
+            else:
+                _append_term_output(f"cd: no such directory: {target_path}\n")
+                _TERM_STATE["last_command"] = raw_cmd
+                _TERM_STATE["exit_code"] = 1
+                _TERM_STATE["finished_at"] = _utc_now_iso()
+            return get_terminal_status(enabled=enabled)
+
+        if sys.platform == "win32":
+            ps_cmd = f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {raw_cmd}"
+            argv = ["powershell", "-NoProfile", "-Command", ps_cmd]
+        elif Path("/bin/bash").exists():
+            argv = ["/bin/bash", "-lc", raw_cmd]
+        else:
+            argv = ["/bin/sh", "-c", raw_cmd]
+
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+
+        _append_term_output(f"\n$ {raw_cmd}\n")
+        _TERM_STATE.update(
+            {
+                "running": True,
+                "last_command": raw_cmd,
+                "exit_code": None,
+                "started_at": _utc_now_iso(),
+                "finished_at": None,
+            }
+        )
+
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=_TERM_STATE["cwd"] if Path(_TERM_STATE["cwd"]).is_dir() else None,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        _TERM_PROC = proc
+
+        async def _stream_worker() -> None:
+            global _TERM_PROC
+            try:
+                assert proc.stdout is not None
+                deadline = asyncio.get_running_loop().time() + 900.0
+                while True:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        proc.kill()
+                        _append_term_output("\n[Command timed out after 900s]\n")
+                        break
+                    try:
+                        chunk = await asyncio.wait_for(proc.stdout.read(2048), timeout=min(5.0, remaining))
+                    except asyncio.TimeoutError:
+                        continue
+                    if not chunk:
+                        break
+                    _append_term_output(chunk.decode("utf-8", errors="replace"))
+                rc = await proc.wait()
+                _TERM_STATE.update(
+                    {
+                        "running": False,
+                        "exit_code": rc,
+                        "finished_at": _utc_now_iso(),
+                    }
+                )
+            except Exception as exc:
+                _append_term_output(f"\n[Terminal error: {exc}]\n")
+                _TERM_STATE.update(
+                    {
+                        "running": False,
+                        "exit_code": -1,
+                        "finished_at": _utc_now_iso(),
+                    }
+                )
+            finally:
+                if _TERM_PROC is proc:
+                    _TERM_PROC = None
+
+        _TERM_TASK = asyncio.create_task(_stream_worker())
+        return get_terminal_status(enabled=enabled)

@@ -282,3 +282,17 @@ export interface LocalAiStatusData {
     pull_qwen: string;
   };
 }
+
+export interface LocalAiTerminalStatus {
+  enabled: boolean;
+  in_docker: boolean;
+  platform: string;
+  shell: string;
+  cwd: string;
+  running: boolean;
+  last_command: string | null;
+  exit_code: number | null;
+  output: string;
+  started_at: string | null;
+  finished_at: string | null;
+}

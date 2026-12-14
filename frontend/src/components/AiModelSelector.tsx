@@ -12,9 +12,11 @@ interface AiModelSelectorProps {
   onStatusRefresh?: () => Promise<void> | void;
   label?: string;
   allowPull?: boolean;
+  onOpenNoListed?: () => void;
 }
 
 const CUSTOM_OPTION = "__custom__";
+const NO_LISTED_OPTION = "__no_listed__";
 
 export function AiModelSelector({
   value,
@@ -24,6 +26,7 @@ export function AiModelSelector({
   onStatusRefresh,
   label = "AI Model",
   allowPull = true,
+  onOpenNoListed,
 }: AiModelSelectorProps) {
   const installedModels = localStatus?.installed_models ?? [];
   const catalogModels = localStatus?.recommended_models ?? [];
@@ -34,6 +37,7 @@ export function AiModelSelector({
   const isInInstalled = installedNamesLower.has(value.trim().toLowerCase());
   const isInCatalog = catalogIdsLower.has(value.trim().toLowerCase());
   const [customMode, setCustomMode] = useState(false);
+  const [noListedSelected, setNoListedSelected] = useState(false);
 
   const [pullState, setPullState] = useState<LocalAiPullState | null>(localStatus?.pull_state ?? null);
   const [pullError, setPullError] = useState<string | null>(null);
@@ -65,8 +69,11 @@ export function AiModelSelector({
     return () => clearInterval(timer);
   }, [pullState?.active, onStatusRefresh]);
 
-  const effectiveSelectValue =
-    customMode || (!isInInstalled && !isInCatalog && value.trim() !== "") ? CUSTOM_OPTION : value.trim() || "qwen2.5:7b";
+  const effectiveSelectValue = noListedSelected
+    ? NO_LISTED_OPTION
+    : customMode || (!isInInstalled && !isInCatalog && value.trim() !== "")
+    ? CUSTOM_OPTION
+    : value.trim() || "qwen2.5:7b";
 
   const selectedCatalogItem = catalogModels.find((c) => c.id.toLowerCase() === value.trim().toLowerCase());
   const isSelectedInstalled =
@@ -77,14 +84,23 @@ export function AiModelSelector({
     Boolean(localStatus?.ollama.running) &&
     value.trim().length > 0 &&
     !isSelectedInstalled &&
-    effectiveSelectValue !== CUSTOM_OPTION;
+    effectiveSelectValue !== CUSTOM_OPTION &&
+    effectiveSelectValue !== NO_LISTED_OPTION;
 
   const handleSelectChange = (nextVal: string) => {
     setPullError(null);
+    if (nextVal === NO_LISTED_OPTION) {
+      setNoListedSelected(true);
+      setCustomMode(false);
+      onOpenNoListed?.();
+      return;
+    }
     if (nextVal === CUSTOM_OPTION) {
+      setNoListedSelected(false);
       setCustomMode(true);
       return;
     }
+    setNoListedSelected(false);
     setCustomMode(false);
     onChange(nextVal);
   };
@@ -128,18 +144,34 @@ export function AiModelSelector({
             ))}
           </optgroup>
 
+          <option value={NO_LISTED_OPTION}>No Listed (Other Local AI / Install via Terminal)...</option>
           <option value={CUSTOM_OPTION}>Custom / Cloud Model Name (OpenAI, Gemini, Claude)...</option>
         </select>
       </label>
 
-      {effectiveSelectValue === CUSTOM_OPTION && (
-        <input
-          type="text"
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder="e.g. qwen2.5:7b, llama3.1, gpt-4o-mini, gemini-2.5-flash"
-          className="w-full min-h-[40px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-        />
+      {(effectiveSelectValue === CUSTOM_OPTION || effectiveSelectValue === NO_LISTED_OPTION) && (
+        <div className="space-y-1.5">
+          <input
+            type="text"
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder="e.g. qwen2.5:7b, llama3.1, gpt-4o-mini, custom-local-model"
+            className="w-full min-h-[40px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+          />
+          {effectiveSelectValue === NO_LISTED_OPTION && !onOpenNoListed && (
+            <div className="flex items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-2.5 py-1.5 text-[11px]">
+              <span className="text-slate-600 dark:text-slate-400">
+                Need to install another local AI engine via shell?
+              </span>
+              <a
+                href="/settings?no_listed=1"
+                className="font-semibold text-accent underline underline-offset-2 hover:text-accent-hover"
+              >
+                Open No Listed Terminal in Settings
+              </a>
+            </div>
+          )}
+        </div>
       )}
 
       {selectedCatalogItem && (
