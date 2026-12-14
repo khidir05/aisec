@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
-import type { LocalAiPullState, LocalAiStatusData } from "@/lib/types";
+import type { LocalAiInstallState, LocalAiPullState, LocalAiStatusData } from "@/lib/types";
 
 interface AiModelSelectorProps {
   value: string;
@@ -42,24 +42,32 @@ export function AiModelSelector({
   const [noListedSelected, setNoListedSelected] = useState(false);
 
   const [pullState, setPullState] = useState<LocalAiPullState | null>(localStatus?.pull_state ?? null);
+  const [installState, setInstallState] = useState<LocalAiInstallState | null>(localStatus?.install_state ?? null);
   const [pullError, setPullError] = useState<string | null>(null);
 
   useEffect(() => {
     if (localStatus?.pull_state) {
       setPullState(localStatus.pull_state);
     }
+    if (localStatus?.install_state) {
+      setInstallState(localStatus.install_state);
+    }
   }, [localStatus]);
 
   useEffect(() => {
-    if (!pullState?.active) return;
+    if (!pullState?.active && !installState?.active) return;
     const timer = setInterval(async () => {
       try {
         const res = await api.getLocalAiPullStatus();
         setPullState(res.pull_state);
-        if (!res.pull_state.active) {
+        setInstallState(res.install_state);
+        const stillBusy = res.pull_state.active || res.install_state.active;
+        if (!stillBusy) {
           clearInterval(timer);
           if (res.pull_state.error) {
             setPullError(res.pull_state.error);
+          } else if (res.install_state.error) {
+            setPullError(res.install_state.error);
           } else {
             await onStatusRefresh?.();
           }
@@ -69,7 +77,7 @@ export function AiModelSelector({
       }
     }, 800);
     return () => clearInterval(timer);
-  }, [pullState?.active, onStatusRefresh]);
+  }, [pullState?.active, installState?.active, onStatusRefresh]);
 
   const effectiveSelectValue = noListedSelected
     ? NO_LISTED_OPTION
@@ -117,6 +125,23 @@ export function AiModelSelector({
       setPullState(started);
     } catch (err) {
       setPullError(err instanceof Error ? err.message : "Failed to start model installation.");
+    }
+  };
+
+  const handleInstallOllama = async () => {
+    setPullError(null);
+    try {
+      const res = await api.installLocalAiRuntime(baseUrl);
+      if (res.install_state) {
+        setInstallState(res.install_state);
+      }
+      if (!res.ok) {
+        setPullError(res.detail || "Unable to install Ollama automatically here. Use No Listed terminal.");
+      } else if (!res.install_state?.active) {
+        await onStatusRefresh?.();
+      }
+    } catch (err) {
+      setPullError(err instanceof Error ? err.message : "Failed to install Ollama.");
     }
   };
 
@@ -233,6 +258,44 @@ export function AiModelSelector({
           </div>
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {/* Explicit Ollama Runtime Item (only installs when user clicks Install here) */}
+            <div className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="truncate font-semibold text-slate-900 dark:text-slate-100">Ollama Runtime</div>
+                  <div className="truncate text-[11px] text-slate-500">
+                    {localStatus?.ollama.running
+                      ? `v${localStatus.ollama.version || "ready"} (running)`
+                      : localStatus?.ollama.installed
+                      ? `v${localStatus.ollama.version || "CLI"} (stopped)`
+                      : "Engine for Qwen, DeepSeek, Llama"}
+                  </div>
+                </div>
+                {localStatus?.ollama.running ? (
+                  <span className="shrink-0 rounded bg-emerald-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                    Installed
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={Boolean(installState?.active)}
+                    onClick={handleInstallOllama}
+                    className="shrink-0 rounded bg-accent px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
+                  >
+                    {installState?.active ? "Installing..." : localStatus?.ollama.installed ? "Start" : "Install"}
+                  </button>
+                )}
+              </div>
+              {installState?.active && (
+                <div className="mt-2 space-y-1">
+                  <div className="truncate font-mono text-[10px] text-slate-600 dark:text-slate-300">{installState.status}</div>
+                  <div className="h-1.5 w-full overflow-hidden rounded bg-slate-200 dark:bg-slate-800">
+                    <div className="h-full w-2/3 animate-pulse bg-accent" />
+                  </div>
+                </div>
+              )}
+            </div>
+
             {extraInstalled.map((m) => {
               const isSelected = value.trim().toLowerCase() === m.name.toLowerCase();
               return (

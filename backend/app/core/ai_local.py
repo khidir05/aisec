@@ -334,78 +334,23 @@ async def _spawn_ollama_daemon() -> dict[str, Any] | None:
     return None
 
 
-async def _ensure_ollama_running(configured_base_url: str = "", progress_cb: Any = None) -> str:
-    """Ensure an Ollama server is reachable; auto-installs/starts Ollama if absent when possible."""
-    probe = await probe_local_ai(configured_base_url)
-    if probe["ollama"]["url"]:
-        return str(probe["ollama"]["url"])
-
-    if shutil.which("ollama"):
-        if progress_cb:
-            progress_cb("starting Ollama runtime...", 2)
-        started = await _spawn_ollama_daemon()
-        if started:
-            return str(started["root"])
-
-    if sys.platform.startswith("linux") and shutil.which("curl") and shutil.which("sh"):
-        if progress_cb:
-            progress_cb("installing Ollama runtime...", 3)
-        install_script = (
-            "if ! command -v zstd >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && [ \"$(id -u)\" = \"0\" ]; then "
-            "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends zstd; fi; "
-            "curl -fsSL https://ollama.com/install.sh | sh"
-        )
-        proc = await asyncio.create_subprocess_exec(
-            "sh",
-            "-c",
-            install_script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
-        if proc.returncode != 0:
-            out_txt = out_b.decode("utf-8", errors="replace")[-500:]
-            raise RuntimeError(f"Failed installing Ollama runtime (exit {proc.returncode}): {out_txt}")
-        if progress_cb:
-            progress_cb("starting Ollama runtime...", 5)
-        started = await _spawn_ollama_daemon()
-        if started:
-            return str(started["root"])
-        raise RuntimeError("Ollama was installed, but failed to bind port 11434 cleanly.")
-
-    if sys.platform == "win32" and shutil.which("winget"):
-        if progress_cb:
-            progress_cb("installing Ollama via winget...", 3)
-        proc = await asyncio.create_subprocess_exec(
-            "winget",
-            "install",
-            "-e",
-            "--id",
-            "Ollama.Ollama",
-            "--accept-source-agreements",
-            "--accept-package-agreements",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
-        if proc.returncode != 0:
-            raise RuntimeError(f"winget Ollama install failed: {out_b.decode('utf-8', errors='replace')[-400:]}")
-        started = await _spawn_ollama_daemon()
-        if started:
-            return str(started["root"])
-
-    raise RuntimeError(
-        "Ollama runtime is not reachable and could not be auto-installed in this environment. "
-        "Start Ollama or use 'No Listed' terminal."
-    )
-
-
 async def start_ollama_pull(model_name: str, configured_base_url: str = "") -> dict[str, Any]:
-    """Ensure Ollama is available (auto-installing/starting if needed) and pull a model in background."""
+    """Pull a model via an already-installed Ollama server without ever auto-installing Ollama."""
     global _PULL_TASK
     clean_model = (model_name or "").strip()
     if not MODEL_NAME_RE.match(clean_model):
         raise ValueError("Invalid model name format. Use e.g. 'qwen2.5:7b' or 'llama3.1'.")
+
+    probe = await probe_local_ai(configured_base_url)
+    ollama_url = probe["ollama"]["url"]
+    if not ollama_url and shutil.which("ollama"):
+        started = await _spawn_ollama_daemon()
+        if started:
+            ollama_url = str(started["root"])
+    if not ollama_url:
+        raise RuntimeError(
+            "Ollama is not installed/running yet. Click Install on the Ollama item first, or use 'No Listed' terminal."
+        )
 
     async with _PULL_LOCK:
         if _PULL_STATE.get("active"):
@@ -415,7 +360,7 @@ async def start_ollama_pull(model_name: str, configured_base_url: str = "") -> d
             {
                 "active": True,
                 "model": clean_model,
-                "status": "checking local AI runtime...",
+                "status": f"pulling {clean_model}...",
                 "completed_bytes": 0,
                 "total_bytes": 0,
                 "percent": 1,
@@ -424,13 +369,8 @@ async def start_ollama_pull(model_name: str, configured_base_url: str = "") -> d
             }
         )
 
-        def _update_prog(msg: str, pct: int) -> None:
-            _PULL_STATE.update({"status": msg, "percent": pct})
-
         async def _pull_worker() -> None:
             try:
-                ollama_url = await _ensure_ollama_running(configured_base_url, progress_cb=_update_prog)
-                _PULL_STATE.update({"status": f"pulling {clean_model}...", "percent": max(5, _PULL_STATE["percent"])})
                 async with httpx.AsyncClient(timeout=httpx.Timeout(1800.0, connect=5.0)) as client:
                     async with client.stream(
                         "POST",

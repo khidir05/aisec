@@ -2008,6 +2008,37 @@ async def test_local_ai_terminal_exec_status_clear_and_disable_guard(monkeypatch
         assert blocked.status_code == 403
 
 
+@pytest.mark.asyncio
+async def test_local_ai_pull_never_auto_installs_ollama(monkeypatch):
+    """Verify pulling a model does not auto-install Ollama when Ollama is absent."""
+    import httpx
+    from app.core import ai_local
+    from app.main import app
+
+    async def fake_probe(_base_url=""):
+        return {
+            "environment": {"in_docker": False, "platform": "linux", "can_auto_install_runtime": True},
+            "ollama": {"installed": False, "running": False, "version": None, "url": None, "openai_base_url": None, "cli_detected": False, "checked_roots": []},
+            "installed_models": [],
+            "recommended_models": [],
+            "pull_state": {},
+            "install_state": {},
+            "setup_commands": {},
+        }
+
+    monkeypatch.setattr(ai_local, "probe_local_ai", fake_probe)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.post(
+            "/api/ai/local/pull",
+            json={"model": "qwen2.5:7b", "base_url": "http://127.0.0.1:11434/v1"},
+        )
+        assert res.status_code == 503
+        assert "Ollama" in res.json()["detail"]
+
+
+
 
 
 
