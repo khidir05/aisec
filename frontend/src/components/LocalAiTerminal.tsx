@@ -104,16 +104,20 @@ export function LocalAiTerminal({ onAiChanged, onClose }: LocalAiTerminalProps) 
         : "curl -fsSL https://ollama.com/install.sh | sh",
     },
     {
-      label: "vLLM (OpenAI Server)",
+      label: "Pull Qwen 2.5 (7B)",
+      cmd: "ollama pull qwen2.5:7b",
+    },
+    {
+      label: "Pull DeepSeek R1 (7B)",
+      cmd: "ollama pull deepseek-r1:7b",
+    },
+    {
+      label: "vLLM Server",
       cmd: "pip install vllm",
     },
     {
       label: "llama-cpp-python Server",
       cmd: "pip install \"llama-cpp-python[server]\"",
-    },
-    {
-      label: "HuggingFace CLI",
-      cmd: "pip install -U huggingface_hub",
     },
     {
       label: "Check Local Runtimes",
@@ -130,7 +134,7 @@ export function LocalAiTerminal({ onAiChanged, onClose }: LocalAiTerminalProps) 
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2 text-xs">
         <div className="flex flex-wrap items-center gap-2 font-mono">
-          <span className="font-bold text-red-400">No Listed Local AI Terminal</span>
+          <span className="font-bold text-red-400">Add Your AI Terminal</span>
           {status && (
             <>
               <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">

@@ -423,14 +423,7 @@ export default function NewScanPage() {
             label="AI Model"
             value={aiModel}
             onChange={setAiModel}
-            baseUrl={aiBaseUrl}
             localStatus={localAiStatus}
-            onStatusRefresh={async () => {
-              try {
-                setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
-              } catch {}
-            }}
-            allowPull={true}
           />
         </div>
 

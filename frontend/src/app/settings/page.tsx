@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import { api, getAdminToken, setAdminToken } from "@/lib/api";
-import { AiModelSelector } from "@/components/AiModelSelector";
 import { LocalAiTerminal } from "@/components/LocalAiTerminal";
 import type { LocalAiStatusData, ProjectCredentialItem, ProjectItem, ReportFormat, SystemResourcesData } from "@/lib/types";
 
@@ -20,8 +19,8 @@ export default function SettingsPage() {
   const [localAiStatus, setLocalAiStatus] = useState<LocalAiStatusData | null>(null);
   const [localAiBusy, setLocalAiBusy] = useState(false);
   const [localAiNotice, setLocalAiNotice] = useState<string | null>(null);
-  const [aiOption, setAiOption] = useState<"available" | "api" | "local">("available");
-  const [showNoListedTerminal, setShowNoListedTerminal] = useState(false);
+  const [showTerminal, setShowTerminal] = useState(false);
+  const [showApiForm, setShowApiForm] = useState(false);
   const [adminToken, setAdminTokenInput] = useState("");
   const [loadingSettings, setLoadingSettings] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -85,9 +84,8 @@ export default function SettingsPage() {
     setAdminTokenInput(getAdminToken());
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
-      if (params.get("no_listed") === "1") {
-        setAiOption("local");
-        setShowNoListedTerminal(true);
+      if (params.get("no_listed") === "1" || params.get("terminal") === "1") {
+        setShowTerminal(true);
       }
     }
     loadData();
@@ -206,7 +204,7 @@ export default function SettingsPage() {
         className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-base font-bold">AI &amp; Output Configuration</h2>
+          <h2 className="text-base font-bold">Available AI &amp; Configuration</h2>
           <button
             type="button"
             disabled={localAiBusy}
@@ -216,151 +214,176 @@ export default function SettingsPage() {
               try {
                 setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
               } catch (err) {
-                setLocalAiNotice(err instanceof Error ? err.message : "Failed to check AI availability.");
+                setLocalAiNotice(err instanceof Error ? err.message : "Failed to refresh available AI list.");
               } finally {
                 setLocalAiBusy(false);
               }
             }}
             className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
           >
-            {localAiBusy ? "Checking..." : "Detect Available AI"}
+            {localAiBusy ? "Checking..." : "Refresh AI List"}
           </button>
         </div>
 
         {(() => {
-          const ollamaRunning = Boolean(localAiStatus?.ollama.running);
-          const apiConfigured = Boolean(
+          const detectedModels = localAiStatus?.installed_models ?? [];
+          const hasConfiguredApi = Boolean(
             hasApiKey ||
               (aiBaseUrl.trim() &&
                 !aiBaseUrl.includes("11434") &&
                 !aiBaseUrl.includes("ollama"))
           );
-          const hasAvailableAi = ollamaRunning || apiConfigured;
-          const resolvedMode: "pick" | "api" | "local" =
-            aiOption === "api"
-              ? "api"
-              : aiOption === "local"
-              ? "local"
-              : ollamaRunning
-              ? "local"
-              : apiConfigured
-              ? "api"
-              : "pick";
 
           return (
             <div className="space-y-4">
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <label className="block text-xs font-medium">
-                  AI Option
-                  <select
-                    aria-label="AI Option"
-                    value={aiOption}
-                    onChange={(e) => {
-                      const next = e.target.value as "available" | "api" | "local";
-                      setAiOption(next);
-                      setLocalAiNotice(null);
-                      if (next === "api" && (aiBaseUrl.includes("11434") || !aiBaseUrl.trim())) {
-                        setAiBaseUrl("https://api.openai.com/v1");
-                        if (!aiModel || aiModel.includes(":") || aiModel === "llama3.1") {
-                          setAiModel("gpt-4o-mini");
-                        }
-                      } else if (next === "local" && aiBaseUrl.startsWith("https://")) {
-                        setAiBaseUrl(localAiStatus?.ollama.openai_base_url || "http://host.docker.internal:11434/v1");
-                      }
-                    }}
-                    className="mt-1 w-full min-h-[40px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-                  >
-                    <option value="available">
-                      {hasAvailableAi
-                        ? `Available (${ollamaRunning ? `Local Ollama v${localAiStatus?.ollama.version || "ready"}` : "Configured API"})`
-                        : "Pick AI Option"}
-                    </option>
-                    <option value="api">Use API (OpenAI / Gemini / Cloud)</option>
-                    <option value="local">Use Local AI (Qwen, DeepSeek, Llama, Ollama)</option>
-                  </select>
-                </label>
+              {/* 1. Available AI List */}
+              <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-900 dark:text-slate-100">
+                    Available AI
+                  </span>
+                  {localAiStatus?.ollama.running && (
+                    <span className="rounded bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                      Ollama v{localAiStatus.ollama.version || "ready"} ({detectedModels.length} model(s))
+                    </span>
+                  )}
+                </div>
 
-                <label className="block text-xs font-medium">
-                  Default Language
-                  <select
-                    value={defaultLanguage}
-                    onChange={(e) => setDefaultLanguage(e.target.value)}
-                    className="mt-1 w-full min-h-[40px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-                  >
-                    <option value="id">Indonesian</option>
-                    <option value="en">English</option>
-                  </select>
-                </label>
+                {detectedModels.length === 0 && !hasConfiguredApi ? (
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    No available AI detected yet. Use Open Terminal to add your local AI or Enter API below.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {detectedModels.map((m) => {
+                      const isActive = aiModel.trim().toLowerCase() === m.name.toLowerCase();
+                      return (
+                        <button
+                          key={m.name}
+                          type="button"
+                          onClick={() => {
+                            setAiModel(m.name);
+                            if (localAiStatus?.ollama.openai_base_url) {
+                              setAiBaseUrl(localAiStatus.ollama.openai_base_url);
+                            }
+                          }}
+                          className={`flex items-center justify-between gap-2 rounded border p-2.5 text-left text-xs transition-colors ${
+                            isActive
+                              ? "border-red-600 bg-red-50/70 dark:border-red-700 dark:bg-red-950/30"
+                              : "border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-mono font-semibold text-slate-900 dark:text-slate-100">
+                              {m.name}
+                            </div>
+                            <div className="truncate text-[11px] text-slate-500">
+                              {m.size_label && m.size_label !== "0 B" ? m.size_label : "Local Endpoint"}
+                            </div>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                              isActive
+                                ? "bg-accent text-white"
+                                : "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
+                            }`}
+                          >
+                            {isActive ? "Active" : "Select"}
+                          </span>
+                        </button>
+                      );
+                    })}
 
-                <label className="block text-xs font-medium">
-                  Default Format
-                  <select
-                    value={defaultFormat}
-                    onChange={(e) => setDefaultFormat(e.target.value as ReportFormat)}
-                    className="mt-1 w-full min-h-[40px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-                  >
-                    <option value="markdown">Markdown (.md)</option>
-                    <option value="pdf">PDF (.pdf)</option>
-                    <option value="docx">Word (.docx)</option>
-                  </select>
-                </label>
+                    {hasConfiguredApi && (
+                      <button
+                        type="button"
+                        onClick={() => setShowApiForm(true)}
+                        className="flex items-center justify-between gap-2 rounded border border-red-600 bg-red-50/70 p-2.5 text-left text-xs dark:border-red-700 dark:bg-red-950/30"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-mono font-semibold text-slate-900 dark:text-slate-100">
+                            API: {aiModel || "Configured Model"}
+                          </div>
+                          <div className="truncate text-[11px] text-slate-500">{aiBaseUrl}</div>
+                        </div>
+                        <span className="shrink-0 rounded bg-accent px-2 py-0.5 font-mono text-[10px] font-semibold text-white">
+                          Configured
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
-              {resolvedMode === "pick" && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs">
-                  <div>
-                    <div className="font-bold text-slate-900 dark:text-slate-100">Pick AI Option</div>
-                    <p className="text-slate-600 dark:text-slate-400">
-                      No local AI runtime or API key was detected yet. Choose how you want to run AI reporting:
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAiOption("api");
-                        if (aiBaseUrl.includes("11434") || !aiBaseUrl.trim()) {
-                          setAiBaseUrl("https://api.openai.com/v1");
-                          setAiModel("gpt-4o-mini");
-                        }
-                      }}
-                      className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      Use API
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAiOption("local")}
-                      className="rounded bg-accent px-3 py-1.5 font-semibold text-white hover:bg-accent-hover"
-                    >
-                      Use Local AI
-                    </button>
-                  </div>
-                </div>
+              {/* 2. Always-Visible Options: Open Terminal (Add Your AI) & Enter API */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowTerminal((prev) => !prev)}
+                  className={`min-h-[40px] rounded border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                    showTerminal
+                      ? "border-red-700 bg-accent text-white hover:bg-accent-hover"
+                      : "border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  Open Terminal (Add Your AI)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowApiForm((prev) => !prev)}
+                  className={`min-h-[40px] rounded border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                    showApiForm
+                      ? "border-red-700 bg-accent text-white hover:bg-accent-hover"
+                      : "border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  Enter API
+                </button>
+              </div>
+
+              {showTerminal && (
+                <LocalAiTerminal
+                  onClose={() => setShowTerminal(false)}
+                  onAiChanged={async () => {
+                    try {
+                      const res = await api.getLocalAiStatus(aiBaseUrl);
+                      setLocalAiStatus(res);
+                      if (res.ollama.running && res.ollama.openai_base_url) {
+                        setAiBaseUrl(res.ollama.openai_base_url);
+                      }
+                    } catch {}
+                  }}
+                />
               )}
 
-              {resolvedMode === "api" && (
+              {showApiForm && (
                 <div className="space-y-3 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="text-slate-500">API Presets:</span>
-                    {[
-                      { label: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-                      { label: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
-                      { label: "LM Studio", url: "http://host.docker.internal:1234/v1", model: "local-model" },
-                    ].map((preset) => (
-                      <button
-                        key={preset.url}
-                        type="button"
-                        onClick={() => {
-                          setAiBaseUrl(preset.url);
-                          setAiModel(preset.model);
-                        }}
-                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 hover:bg-slate-100 dark:hover:bg-slate-800"
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      API Endpoint Configuration
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      {[
+                        { label: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+                        { label: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
+                        { label: "Ollama (:11434)", url: "http://host.docker.internal:11434/v1", model: "qwen2.5:7b" },
+                        { label: "LM Studio (:1234)", url: "http://host.docker.internal:1234/v1", model: "local-model" },
+                      ].map((preset) => (
+                        <button
+                          key={preset.url}
+                          type="button"
+                          onClick={() => {
+                            setAiBaseUrl(preset.url);
+                            setAiModel(preset.model);
+                          }}
+                          className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
+
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                     <label className="block text-xs font-medium">
                       API Base URL
@@ -373,7 +396,7 @@ export default function SettingsPage() {
                       />
                     </label>
                     <label className="block text-xs font-medium">
-                      API Key {hasApiKey ? "(Stored encrypted)" : ""}
+                      API Key {hasApiKey ? "(Stored encrypted)" : "(Optional for local)"}
                       <input
                         type="password"
                         value={aiApiKey}
@@ -396,80 +419,32 @@ export default function SettingsPage() {
                 </div>
               )}
 
-              {resolvedMode === "local" && (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <label className="block text-xs font-medium">
-                      Local AI Base URL
-                      <input
-                        type="text"
-                        value={aiBaseUrl}
-                        onChange={(e) => setAiBaseUrl(e.target.value)}
-                        placeholder="http://host.docker.internal:11434/v1"
-                        className="mt-1 w-full min-h-[40px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
-                      />
-                    </label>
-                    <div className="flex flex-col justify-end space-y-1 text-xs">
-                      <span className="font-medium">Local Runtime Status</span>
-                      <div className="flex min-h-[40px] flex-wrap items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-1.5">
-                        {ollamaRunning ? (
-                          <span className="font-mono text-emerald-700 dark:text-emerald-300 font-semibold">
-                            Ollama v{localAiStatus?.ollama.version || "ready"} ({localAiStatus?.installed_models.length || 0} installed)
-                          </span>
-                        ) : (
-                          <span className="font-mono text-slate-600 dark:text-slate-400">
-                            Ollama Not Running
-                          </span>
-                        )}
-                        {!ollamaRunning && (
-                          <button
-                            type="button"
-                            onClick={() => setShowNoListedTerminal(true)}
-                            className="text-[11px] font-semibold text-accent underline underline-offset-2 hover:text-accent-hover"
-                          >
-                            Setup via Terminal
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <AiModelSelector
-                    label="Select Local AI Model"
-                    value={aiModel}
-                    onChange={setAiModel}
-                    baseUrl={aiBaseUrl}
-                    localStatus={localAiStatus}
-                    onStatusRefresh={async () => {
-                      try {
-                        const res = await api.getLocalAiStatus(aiBaseUrl);
-                        setLocalAiStatus(res);
-                        if (res.ollama.running && res.ollama.openai_base_url) {
-                          setAiBaseUrl(res.ollama.openai_base_url);
-                        }
-                      } catch {}
-                    }}
-                    allowPull={true}
-                    showCards={true}
-                    onOpenNoListed={() => setShowNoListedTerminal(true)}
-                  />
-
-                  {showNoListedTerminal && (
-                    <LocalAiTerminal
-                      onClose={() => setShowNoListedTerminal(false)}
-                      onAiChanged={async () => {
-                        try {
-                          const res = await api.getLocalAiStatus(aiBaseUrl);
-                          setLocalAiStatus(res);
-                          if (res.ollama.running && res.ollama.openai_base_url) {
-                            setAiBaseUrl(res.ollama.openai_base_url);
-                          }
-                        } catch {}
-                      }}
-                    />
-                  )}
-                </div>
-              )}
+              {/* Output Language & Document Format */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <label className="block text-xs font-medium">
+                  Default Language
+                  <select
+                    value={defaultLanguage}
+                    onChange={(e) => setDefaultLanguage(e.target.value)}
+                    className="mt-1 w-full min-h-[40px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  >
+                    <option value="id">Indonesian</option>
+                    <option value="en">English</option>
+                  </select>
+                </label>
+                <label className="block text-xs font-medium">
+                  Default Format
+                  <select
+                    value={defaultFormat}
+                    onChange={(e) => setDefaultFormat(e.target.value as ReportFormat)}
+                    className="mt-1 w-full min-h-[40px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  >
+                    <option value="markdown">Markdown (.md)</option>
+                    <option value="pdf">PDF (.pdf)</option>
+                    <option value="docx">Word (.docx)</option>
+                  </select>
+                </label>
+              </div>
 
               {localAiNotice && (
                 <div className="rounded border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-amber-200">
