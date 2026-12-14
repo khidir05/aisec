@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { api, getAdminToken, setAdminToken } from "@/lib/api";
-import type { ProjectCredentialItem, ProjectItem, ReportFormat, SystemResourcesData } from "@/lib/types";
+import { AiModelSelector } from "@/components/AiModelSelector";
+import type { LocalAiStatusData, ProjectCredentialItem, ProjectItem, ReportFormat, SystemResourcesData } from "@/lib/types";
 
 export default function SettingsPage() {
   const [aiBaseUrl, setAiBaseUrl] = useState("http://host.docker.internal:11434/v1");
@@ -15,6 +16,9 @@ export default function SettingsPage() {
   const [maxCpuPercent, setMaxCpuPercent] = useState(90);
   const [gpuMode, setGpuMode] = useState<"auto" | "gpu" | "cpu">("auto");
   const [sysResources, setSysResources] = useState<SystemResourcesData | null>(null);
+  const [localAiStatus, setLocalAiStatus] = useState<LocalAiStatusData | null>(null);
+  const [localAiBusy, setLocalAiBusy] = useState(false);
+  const [localAiNotice, setLocalAiNotice] = useState<string | null>(null);
   const [adminToken, setAdminTokenInput] = useState("");
   const [loadingSettings, setLoadingSettings] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -46,6 +50,13 @@ export default function SettingsPage() {
         setSysResources(res);
       } catch {
         setSysResources(null);
+      }
+
+      try {
+        const localRes = await api.getLocalAiStatus(s.ai_base_url);
+        setLocalAiStatus(localRes);
+      } catch {
+        setLocalAiStatus(null);
       }
 
       const px = await api.getProxyStatus();
@@ -184,7 +195,139 @@ export default function SettingsPage() {
         onSubmit={handleSave}
         className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
       >
-        <h2 className="text-base font-bold">Default AI Endpoint Configuration</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-bold">Default AI Endpoint &amp; Local AI Configuration</h2>
+          <button
+            type="button"
+            disabled={localAiBusy}
+            onClick={async () => {
+              setLocalAiBusy(true);
+              setLocalAiNotice(null);
+              try {
+                setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
+              } catch (err) {
+                setLocalAiNotice(err instanceof Error ? err.message : "Failed to detect local AI runtime.");
+              } finally {
+                setLocalAiBusy(false);
+              }
+            }}
+            className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+          >
+            {localAiBusy ? "Detecting..." : "Detect Local AI"}
+          </button>
+        </div>
+
+        {/* Local AI / Ollama Runtime Card */}
+        <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-slate-900 dark:text-slate-100">Local AI Runtime (Ollama):</span>
+              {localAiStatus?.ollama.running ? (
+                <span className="rounded bg-emerald-100 px-2 py-0.5 font-mono font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                  Running (v{localAiStatus.ollama.version || "detected"}, {localAiStatus.installed_models.length} model(s))
+                </span>
+              ) : localAiStatus?.ollama.installed ? (
+                <span className="rounded bg-amber-100 px-2 py-0.5 font-mono font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                  Installed v{localAiStatus.ollama.version || "CLI"} (Service Stopped)
+                </span>
+              ) : (
+                <span className="rounded bg-slate-200 px-2 py-0.5 font-mono font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                  Not Detected
+                </span>
+              )}
+              {localAiStatus?.ollama.url && (
+                <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                  at {localAiStatus.ollama.url}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {localAiStatus?.ollama.running &&
+                localAiStatus.ollama.openai_base_url &&
+                aiBaseUrl.trim().replace(/\/+$/, "") !== localAiStatus.ollama.openai_base_url && (
+                  <button
+                    type="button"
+                    onClick={() => setAiBaseUrl(localAiStatus.ollama.openai_base_url || aiBaseUrl)}
+                    className="rounded border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 px-2.5 py-1 text-[11px] font-semibold text-red-800 dark:text-red-200 hover:bg-red-100 dark:hover:bg-red-900/40"
+                  >
+                    Use Detected Ollama URL
+                  </button>
+                )}
+
+              {!localAiStatus?.ollama.running && (
+                <button
+                  type="button"
+                  disabled={localAiBusy}
+                  onClick={async () => {
+                    setLocalAiBusy(true);
+                    setLocalAiNotice(null);
+                    try {
+                      const res = await api.installLocalAiRuntime(aiBaseUrl);
+                      if (res.ok) {
+                        setLocalAiNotice(res.detail || `Ollama action: ${res.action}. Refreshing runtime status...`);
+                        setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
+                      } else {
+                        setLocalAiNotice(res.detail || "Automatic host installation is unavailable from inside Docker.");
+                      }
+                    } catch (err) {
+                      setLocalAiNotice(err instanceof Error ? err.message : "Failed to install/start Ollama.");
+                    } finally {
+                      setLocalAiBusy(false);
+                    }
+                  }}
+                  className="rounded bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
+                >
+                  {localAiStatus?.ollama.installed ? "Start Ollama Service" : "Install Ollama Runtime"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {localAiStatus && !localAiStatus.ollama.running && localAiStatus.environment.in_docker && (
+            <div className="space-y-1.5 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 text-[11px]">
+              <div className="font-semibold text-slate-800 dark:text-slate-200">
+                Quick Setup on Docker Server (run on host shell, then click Detect Local AI):
+              </div>
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                <div className="rounded bg-slate-100 dark:bg-slate-950 px-2 py-1.5 font-mono">
+                  <div className="text-[10px] text-slate-500">Option A: Docker Built-in Ollama Container</div>
+                  <div className="break-all select-all">{localAiStatus.setup_commands.docker_compose}</div>
+                </div>
+                <div className="rounded bg-slate-100 dark:bg-slate-950 px-2 py-1.5 font-mono">
+                  <div className="text-[10px] text-slate-500">Option B: Direct Ubuntu Host Install</div>
+                  <div className="break-all select-all">{localAiStatus.setup_commands.linux_host}</div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {localAiNotice && (
+            <div className="rounded border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-amber-200">
+              {localAiNotice}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="text-slate-500">Endpoint Presets:</span>
+            {[
+              { label: "Ollama (Docker Host)", url: "http://host.docker.internal:11434/v1" },
+              { label: "Ollama (Compose Service)", url: "http://ollama:11434/v1" },
+              { label: "Ollama (Localhost)", url: "http://localhost:11434/v1" },
+              { label: "LM Studio", url: "http://host.docker.internal:1234/v1" },
+            ].map((preset) => (
+              <button
+                key={preset.url}
+                type="button"
+                onClick={() => setAiBaseUrl(preset.url)}
+                className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block text-xs font-medium">
             Base URL (OpenAI-compatible)
@@ -196,15 +339,19 @@ export default function SettingsPage() {
               className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
             />
           </label>
-          <label className="block text-xs font-medium">
-            Model Name
-            <input
-              type="text"
-              value={aiModel}
-              onChange={(e) => setAiModel(e.target.value)}
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
-            />
-          </label>
+          <AiModelSelector
+            label="AI Model (Local Dropdown / Custom)"
+            value={aiModel}
+            onChange={setAiModel}
+            baseUrl={aiBaseUrl}
+            localStatus={localAiStatus}
+            onStatusRefresh={async () => {
+              try {
+                setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
+              } catch {}
+            }}
+            allowPull={true}
+          />
           <label className="block text-xs font-medium">
             API Key {hasApiKey ? "(Stored encrypted; enter new value to replace)" : "(Optional for local endpoint)"}
             <input

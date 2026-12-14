@@ -218,3 +218,67 @@ export interface SystemResourcesData {
     nvidia_nodes: string[];
   };
 }
+
+export interface LocalAiInstalledModel {
+  name: string;
+  size_bytes: number;
+  size_label: string;
+  family: string;
+  parameter_size: string;
+  modified_at: string;
+}
+
+export interface LocalAiCatalogModel {
+  id: string;
+  label: string;
+  family: string;
+  size_hint: string;
+  recommended_for: string;
+  installed: boolean;
+}
+
+export interface LocalAiPullState {
+  active: boolean;
+  model: string | null;
+  status: string;
+  completed_bytes: number;
+  total_bytes: number;
+  percent: number;
+  error: string | null;
+  finished_at: string | null;
+}
+
+export interface LocalAiInstallState {
+  active: boolean;
+  status: string;
+  method: string | null;
+  log: string;
+  error: string | null;
+  finished_at: string | null;
+}
+
+export interface LocalAiStatusData {
+  environment: {
+    in_docker: boolean;
+    platform: string;
+    can_auto_install_runtime: boolean;
+  };
+  ollama: {
+    installed: boolean;
+    running: boolean;
+    version: string | null;
+    url: string | null;
+    openai_base_url: string | null;
+    cli_detected: boolean;
+    checked_roots: string[];
+  };
+  installed_models: LocalAiInstalledModel[];
+  recommended_models: LocalAiCatalogModel[];
+  pull_state: LocalAiPullState;
+  install_state: LocalAiInstallState;
+  setup_commands: {
+    docker_compose: string;
+    linux_host: string;
+    pull_qwen: string;
+  };
+}

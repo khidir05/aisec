@@ -56,6 +56,7 @@ def build_k6_script(
         stage_ends_sec.append(acc)
 
     step_count = len(stages)
+    url_count = max(1, len(endpoints))
     headers_json = json.dumps(auth_headers or {})
     urls_json = json.dumps(endpoints)
     stage_ends_json = json.dumps(stage_ends_sec)
@@ -66,10 +67,13 @@ import {{ Counter, Rate, Trend }} from 'k6/metrics';
 import exec from 'k6/execution';
 
 const rateLimited429 = new Counter('rate_limited_429');
+const client4xxCount = new Counter('client_4xx_count');
+const serviceErrorRate = new Rate('service_error_rate');
 const TARGET_URLS = {urls_json};
 const CUSTOM_HEADERS = {headers_json};
 const STAGE_ENDS_SEC = {stage_ends_json};
 const STEP_COUNT = {step_count};
+const URL_COUNT = {url_count};
 const FALLBACK_START_MS = Date.now();
 
 const stepReqs = [];
@@ -83,6 +87,19 @@ for (let i = 1; i <= STEP_COUNT; i++) {{
   stepDuration.push(new Trend(`step_${{i}}_duration`));
 }}
 
+const urlReqs = [];
+const urlErrors = [];
+const urlFailed = [];
+const url429 = [];
+const urlDuration = [];
+for (let u = 0; u < URL_COUNT; u++) {{
+  urlReqs.push(new Counter(`url_${{u}}_reqs`));
+  urlErrors.push(new Counter(`url_${{u}}_errors`));
+  urlFailed.push(new Rate(`url_${{u}}_failed`));
+  url429.push(new Counter(`url_${{u}}_429`));
+  urlDuration.push(new Trend(`url_${{u}}_duration`));
+}}
+
 function resolveStepIndex() {{
   let elapsedSec = (Date.now() - FALLBACK_START_MS) / 1000.0;
   try {{
@@ -91,7 +108,7 @@ function resolveStepIndex() {{
     }}
   }} catch (_e) {{}}
   for (let i = 0; i < STAGE_ENDS_SEC.length; i++) {{
-    if (elapsedSec <= STAGE_ENDS_SEC[i]) {{
+    if (elapsedSec < STAGE_ENDS_SEC[i]) {{
       return i;
     }}
   }}
@@ -100,29 +117,44 @@ function resolveStepIndex() {{
 
 export const options = {{
   summaryTrendStats: ['avg', 'min', 'med', 'max', 'p(90)', 'p(95)'],
+  gracefulStop: '3s',
   stages: [
     {stage_js}
   ],
   thresholds: {{
     http_req_duration: ['p(95)<2000'],
-    http_req_failed: ['rate<0.15'],
+    service_error_rate: ['rate<0.15'],
   }},
 }};
 
 export default function () {{
   const stepIdx = resolveStepIndex();
-  for (const url of TARGET_URLS) {{
-    const res = http.get(url, {{ headers: CUSTOM_HEADERS, timeout: '10s' }});
+  for (let u = 0; u < TARGET_URLS.length; u++) {{
+    const url = TARGET_URLS[u];
+    const res = http.get(url, {{ headers: CUSTOM_HEADERS, timeout: '8s' }});
     if (res.status === 429) {{
       rateLimited429.add(1);
+      url429[u].add(1);
+    }} else if (res.status >= 400 && res.status < 500) {{
+      client4xxCount.add(1);
     }}
     const isErr = res.status === 0 || res.status >= 500 || res.status === 429;
+    const durMs = res.timings && typeof res.timings.duration === 'number' ? res.timings.duration : 0;
+    serviceErrorRate.add(isErr ? 1 : 0);
+
     stepReqs[stepIdx].add(1);
     if (isErr) {{
       stepErrors[stepIdx].add(1);
     }}
     stepFailed[stepIdx].add(isErr ? 1 : 0);
-    stepDuration[stepIdx].add(res.timings && typeof res.timings.duration === 'number' ? res.timings.duration : 0);
+    stepDuration[stepIdx].add(durMs);
+
+    urlReqs[u].add(1);
+    if (isErr) {{
+      urlErrors[u].add(1);
+    }}
+    urlFailed[u].add(isErr ? 1 : 0);
+    urlDuration[u].add(durMs);
 
     check(res, {{
       'status is < 500': (r) => r.status > 0 && r.status < 500,
@@ -135,7 +167,7 @@ export default function () {{
 
 def _classify_step_status(requests: int, err_pct: float, p95_ms: float) -> str:
     if requests == 0:
-        return "OK"
+        return "NO_DATA"
     if err_pct >= 25.0 or (err_pct >= 15.0 and p95_ms >= 2000.0):
         return "DOWN"
     if err_pct >= 5.0 or p95_ms >= 2000.0:
@@ -212,6 +244,7 @@ class K6Runner(BaseRunner):
         metrics_data = summary.get("metrics", {})
         http_reqs = metrics_data.get("http_reqs", {}).get("values", {})
         http_dur = metrics_data.get("http_req_duration", {}).get("values", {})
+        svc_failed = metrics_data.get("service_error_rate", {}).get("values", {})
         http_failed = metrics_data.get("http_req_failed", {}).get("values", {})
         rl_429 = metrics_data.get("rate_limited_429", {}).get("values", {})
         data_recv = metrics_data.get("data_received", {}).get("values", {})
@@ -223,9 +256,15 @@ class K6Runner(BaseRunner):
         rps = round(float(http_reqs.get("rate", 0.0) or 0.0), 2)
         p95_ms = round(float(http_dur.get("p(95)", 0.0) or 0.0), 2)
         avg_ms = round(float(http_dur.get("avg", 0.0) or 0.0), 2)
-        err_rate_pct = round(float(http_failed.get("rate", 0.0) or 0.0) * 100.0, 2)
+        err_source = svc_failed if "rate" in svc_failed else http_failed
+        err_rate_pct = round(float(err_source.get("rate", 0.0) or 0.0) * 100.0, 2)
         count_429 = int(rl_429.get("count", 0) or 0)
-        thresholds_passed = exec_out.get("exit_code", 0) == 0
+        thresholds_passed = (
+            total_reqs > 0
+            and exec_out.get("exit_code", 0) == 0
+            and err_rate_pct < 15.0
+            and p95_ms < 2000.0
+        )
 
         # Parse step-by-step load ladder breakdown
         step_breakdown: list[dict[str, Any]] = []
@@ -284,7 +323,9 @@ class K6Runner(BaseRunner):
                 f"[LOAD] Step {idx}/{safe_steps} ({st['target_vus']} VUs, {st['duration_seconds']}s): reqs={s_reqs}, rps={s_rps}, p95={s_p95}ms, err={s_err_pct}% -> {s_status}",
             )
 
-        if breaking_point_step is not None and max_safe_vus is None:
+        if total_reqs == 0:
+            max_safe_vus = 0
+        elif breaking_point_step is not None and max_safe_vus is None:
             max_safe_vus = 0
         elif breaking_point_step is None and max_safe_vus is None:
             max_safe_vus = safe_vus
@@ -320,32 +361,55 @@ class K6Runner(BaseRunner):
         sent_bytes = int(data_sent.get("count", 0) or 0)
         sent_bps = round(float(data_sent.get("rate", 0.0) or 0.0), 2)
 
-        for url in urls:
+        for u_idx, url in enumerate(urls):
+            u_reqs_val = metrics_data.get(f"url_{u_idx}_reqs", {}).get("values") or {}
+            u_fail_val = metrics_data.get(f"url_{u_idx}_failed", {}).get("values") or {}
+            u_dur_val = metrics_data.get(f"url_{u_idx}_duration", {}).get("values") or {}
+            u_429_val = metrics_data.get(f"url_{u_idx}_429", {}).get("values") or {}
+
+            has_per_url = "count" in u_reqs_val or "avg" in u_dur_val
+            if has_per_url and len(urls) > 1:
+                u_total = int(u_reqs_val.get("count", 0) or 0)
+                u_rps = round(u_total / max(1, effective_duration), 2)
+                u_p95 = round(float(u_dur_val.get("p(95)", 0.0) or 0.0), 2)
+                u_avg = round(float(u_dur_val.get("avg", 0.0) or 0.0), 2)
+                u_err = round(float(u_fail_val.get("rate", 0.0) or 0.0) * 100.0, 2)
+                u_429 = int(u_429_val.get("count", 0) or 0)
+                u_pass = u_total > 0 and u_err < 15.0 and u_p95 < 2000.0 and (u_idx > 0 or breaking_point_step is None)
+            else:
+                u_total = total_reqs
+                u_rps = rps
+                u_p95 = p95_ms
+                u_avg = avg_ms
+                u_err = err_rate_pct
+                u_429 = count_429
+                u_pass = thresholds_passed and breaking_point_step is None
+
             metric_entry = {
                 "endpoint": url,
                 "vus": safe_vus,
                 "vus_max": vus_max,
                 "k6_steps": safe_steps,
                 "duration_seconds": effective_duration,
-                "total_requests": total_reqs,
-                "rps": rps,
-                "iterations": iterations_count,
-                "iterations_per_sec": iterations_rate,
-                "data_received_bytes": recv_bytes,
-                "data_received_rate_bps": recv_bps,
-                "data_sent_bytes": sent_bytes,
-                "data_sent_rate_bps": sent_bps,
-                "p95_latency_ms": p95_ms,
-                "avg_latency_ms": avg_ms,
-                "error_rate_percent": err_rate_pct,
-                "rate_limited_429_count": count_429,
-                "thresholds_passed": thresholds_passed and breaking_point_step is None,
+                "total_requests": u_total,
+                "rps": u_rps,
+                "iterations": iterations_count if u_idx == 0 else u_total,
+                "iterations_per_sec": iterations_rate if u_idx == 0 else u_rps,
+                "data_received_bytes": recv_bytes if u_idx == 0 else 0,
+                "data_received_rate_bps": recv_bps if u_idx == 0 else 0.0,
+                "data_sent_bytes": sent_bytes if u_idx == 0 else 0,
+                "data_sent_rate_bps": sent_bps if u_idx == 0 else 0.0,
+                "p95_latency_ms": u_p95,
+                "avg_latency_ms": u_avg,
+                "error_rate_percent": u_err,
+                "rate_limited_429_count": u_429,
+                "thresholds_passed": u_pass,
                 "max_safe_vus": max_safe_vus,
-                "breaking_point_step": breaking_point_step,
-                "breaking_point_vus": breaking_point_vus,
-                "breaking_reason": breaking_reason,
-                "step_breakdown": step_breakdown,
-                "timings": timings,
+                "breaking_point_step": breaking_point_step if u_idx == 0 else None,
+                "breaking_point_vus": breaking_point_vus if u_idx == 0 else None,
+                "breaking_reason": breaking_reason if u_idx == 0 else None,
+                "step_breakdown": step_breakdown if u_idx == 0 else [],
+                "timings": timings if u_idx == 0 else {},
             }
             result.metrics.append(metric_entry)
 

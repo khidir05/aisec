@@ -236,3 +236,8 @@ class AppSettingsUpdate(BaseModel):
     redact_sensitive_data: bool | None = None
     max_cpu_percent: int | None = Field(default=None, ge=25, le=100)
     gpu_mode: str | None = Field(default=None, pattern="^(auto|gpu|cpu)$")
+
+
+class LocalAiPullRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=120)
+    base_url: str | None = None

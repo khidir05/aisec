@@ -181,8 +181,9 @@ class LogicRouter:
         }
 
     def select_k6_targets(self, endpoints: list[EndpointCandidate], limit: int = 5) -> list[EndpointCandidate]:
-        """Select up to `limit` high-value endpoints for load, spike, and rate-limit testing."""
-        selected: list[EndpointCandidate] = []
+        """Select up to `limit` high-value application/API endpoints for load testing (excluding metadata/static paths)."""
+        skip_paths = {"/robots.txt", "/sitemap.xml", "/favicon.ico", "/manifest.webmanifest"}
+        ranked: list[tuple[int, EndpointCandidate]] = []
         seen_urls: set[str] = set()
 
         for ep in endpoints:
@@ -190,13 +191,19 @@ class LogicRouter:
                 continue
             if ep.method.upper() != "GET":
                 continue
+            parsed = urlparse(ep.url)
+            path_lower = parsed.path.lower()
+            if path_lower in skip_paths or path_lower.startswith("/.well-known/") or path_lower.startswith(INFRA_TELEMETRY_PREFIXES):
+                continue
             if ep.url in seen_urls:
                 continue
             if "get_data" in ep.tags or ep.status_code < 400:
                 seen_urls.add(ep.url)
-                selected.append(ep)
-            if len(selected) >= max(1, limit):
-                break
+                priority = 0 if "get_data" in ep.tags else (1 if ep.status_code == 200 else 2)
+                ranked.append((priority, ep))
+
+        ranked.sort(key=lambda item: item[0])
+        selected = [ep for _, ep in ranked[: max(1, limit)]]
 
         if not selected:
             selected.append(EndpointCandidate(method="GET", url=self.scope_guard.target_url, status_code=200))

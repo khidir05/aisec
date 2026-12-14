@@ -1762,3 +1762,220 @@ async def test_manifest_download_skip_and_infra_telemetry_exclusion():
         srv.server_close()
 
 
+@pytest.mark.asyncio
+async def test_k6_per_url_metrics_4xx_consistency_and_zero_req_guard(monkeypatch):
+    """Verify per-URL metrics isolation, service_error_rate vs 4xx consistency, and 0-req -> NO_DATA / max_safe_vus=0."""
+    from app.core.scope_guard import ScopeGuard
+    from app.core.security import LogRedactor
+    from app.orchestrator.logic_router import EndpointCandidate, LogicRouter
+    from app.orchestrator.normalizer import ReportNormalizer
+    from app.runners.k6_runner import K6Runner, _classify_step_status, build_k6_script
+
+    assert _classify_step_status(0, 0.0, 0.0) == "NO_DATA"
+
+    # select_k6_targets must skip /robots.txt and /cdn-cgi/* in favor of real app/API endpoints
+    guard = ScopeGuard(target_url="https://example.com", authorization_confirmed=True)
+    router = LogicRouter(guard)
+    chosen = router.select_k6_targets(
+        [
+            EndpointCandidate(method="GET", url="https://example.com/robots.txt", status_code=200),
+            EndpointCandidate(method="GET", url="https://example.com/cdn-cgi/trace", status_code=200),
+            EndpointCandidate(method="GET", url="https://example.com/api/items?q=1", status_code=200, tags=["get_data"]),
+            EndpointCandidate(method="GET", url="https://example.com/login", status_code=200),
+        ],
+        limit=5,
+    )
+    chosen_urls = [c.url for c in chosen]
+    assert "https://example.com/robots.txt" not in chosen_urls
+    assert "https://example.com/cdn-cgi/trace" not in chosen_urls
+    assert chosen_urls[0] == "https://example.com/api/items?q=1"
+
+    script = build_k6_script(["https://example.com/a", "https://example.com/b"], vus=20, duration_seconds=10, steps=2)
+    assert "service_error_rate" in script
+    assert "URL_COUNT = 2" in script and "url_${u}_reqs" in script
+
+    # Multi-URL run with 401/404 responses on URL #1 (http_req_failed=0.50, service_error_rate=0.0)
+    runner = K6Runner(redactor=LogRedactor())
+
+    async def fake_multi_exec(mode, service_url, runner_token, script_js, timeout_seconds, stages=None, gomaxprocs=None):
+        return {
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "summary": {
+                "metrics": {
+                    "http_reqs": {"values": {"count": 200, "rate": 20.0}},
+                    "iterations": {"values": {"count": 100, "rate": 10.0}},
+                    "http_req_duration": {"values": {"avg": 50.0, "p(95)": 120.0}},
+                    "http_req_failed": {"values": {"rate": 0.50}},
+                    "service_error_rate": {"values": {"rate": 0.0}},
+                    "rate_limited_429": {"values": {"count": 0}},
+                    "url_0_reqs": {"values": {"count": 100}},
+                    "url_0_failed": {"values": {"rate": 0.0}},
+                    "url_0_duration": {"values": {"avg": 30.0, "p(95)": 60.0}},
+                    "url_0_429": {"values": {"count": 0}},
+                    "url_1_reqs": {"values": {"count": 100}},
+                    "url_1_failed": {"values": {"rate": 0.0}},
+                    "url_1_duration": {"values": {"avg": 70.0, "p(95)": 160.0}},
+                    "url_1_429": {"values": {"count": 0}},
+                    "step_1_reqs": {"values": {"count": 100}},
+                    "step_1_errors": {"values": {"count": 0}},
+                    "step_1_failed": {"values": {"rate": 0.0}},
+                    "step_1_duration": {"values": {"avg": 45.0, "p(95)": 110.0}},
+                    "step_2_reqs": {"values": {"count": 100}},
+                    "step_2_errors": {"values": {"count": 0}},
+                    "step_2_failed": {"values": {"rate": 0.0}},
+                    "step_2_duration": {"values": {"avg": 55.0, "p(95)": 130.0}},
+                }
+            },
+        }
+
+    monkeypatch.setattr(runner, "_execute", fake_multi_exec)
+    res_multi = await runner.run(
+        scope_guard=guard,
+        targets=[{"method": "GET", "url": "https://example.com/a"}, {"method": "GET", "url": "https://example.com/b"}],
+        vus=20,
+        duration_seconds=10,
+        steps=2,
+    )
+    assert len(res_multi.metrics) == 2
+    assert res_multi.metrics[0]["thresholds_passed"] is True
+    assert res_multi.metrics[0]["error_rate_percent"] == 0.0
+    assert res_multi.metrics[0]["p95_latency_ms"] == 60.0
+    assert res_multi.metrics[1]["p95_latency_ms"] == 160.0
+    assert len(res_multi.metrics[0]["step_breakdown"]) == 2
+    assert res_multi.metrics[1]["step_breakdown"] == []
+
+    # 0-request failure must report max_safe_vus=0, thresholds_passed=False, and NO_DATA steps
+    async def fake_zero_exec(mode, service_url, runner_token, script_js, timeout_seconds, stages=None, gomaxprocs=None):
+        return {"exit_code": -1, "stdout": "", "stderr": "connection refused", "summary": {"metrics": {}}}
+
+    monkeypatch.setattr(runner, "_execute", fake_zero_exec)
+    res_zero = await runner.run(scope_guard=guard, targets=[{"method": "GET", "url": "https://example.com/a"}], vus=100, duration_seconds=10, steps=2)
+    assert res_zero.metrics[0]["max_safe_vus"] == 0
+    assert res_zero.metrics[0]["thresholds_passed"] is False
+    assert all(s["status"] == "NO_DATA" for s in res_zero.metrics[0]["step_breakdown"])
+    rep_zero = ReportNormalizer(redactor=LogRedactor()).build_unified_report(
+        scan_id="scan_zero",
+        target_url="https://example.com",
+        raw_findings=[],
+        raw_endpoints=[],
+        raw_metrics=res_zero.metrics,
+        errors=[],
+    )
+    assert rep_zero.summary.performance_score == "no_data"
+
+
+@pytest.mark.asyncio
+async def test_local_ai_probe_catalog_and_pull_validation(tmp_path):
+    """Verify /api/ai/local/status detects Ollama version & installed models, and /api/ai/local/pull streams pull progress."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import httpx
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.db.session import Base
+    from app.main import app, get_db
+
+    pulled_models: list[str] = []
+
+    class MockOllamaHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/api/version":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"version":"0.5.7"}')
+            elif self.path == "/api/tags":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "models": [
+                                {
+                                    "name": "qwen2.5:7b",
+                                    "size": 4700000000,
+                                    "details": {"family": "qwen2", "parameter_size": "7.6B"},
+                                }
+                            ]
+                        }
+                    ).encode("utf-8")
+                )
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):  # noqa: N802
+            if self.path == "/api/pull":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                pulled_models.append(body.get("name", ""))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.end_headers()
+                lines = [
+                    json.dumps({"status": "pulling manifest"}),
+                    json.dumps({"status": "downloading digest", "completed": 500, "total": 1000}),
+                    json.dumps({"status": "success", "completed": 1000, "total": 1000}),
+                ]
+                self.wfile.write(("\n".join(lines) + "\n").encode("utf-8"))
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MockOllamaHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/local_ai_test.db", future=True)
+    test_session_maker = async_sessionmaker(test_engine, expire_on_commit=False)
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async def override_get_db():
+        async with test_session_maker() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        mock_base = f"http://127.0.0.1:{port}/v1"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            st = await client.get("/api/ai/local/status", params={"base_url": mock_base})
+            assert st.status_code == 200
+            data = st.json()
+            assert data["ollama"]["running"] is True
+            assert data["ollama"]["version"] == "0.5.7"
+            assert any(m["name"] == "qwen2.5:7b" for m in data["installed_models"])
+            cat_map = {c["id"]: c["installed"] for c in data["recommended_models"]}
+            assert cat_map["qwen2.5:7b"] is True
+            assert cat_map["qwen2.5:3b"] is False
+
+            bad = await client.post("/api/ai/local/pull", json={"model": "invalid model!!", "base_url": mock_base})
+            assert bad.status_code == 400
+
+            ok = await client.post("/api/ai/local/pull", json={"model": "qwen2.5:3b", "base_url": mock_base})
+            assert ok.status_code == 200
+            for _ in range(30):
+                await asyncio.sleep(0.05)
+                ps = (await client.get("/api/ai/local/pull/status")).json()["pull_state"]
+                if not ps["active"]:
+                    break
+            assert ps["status"] == "success"
+            assert ps["percent"] == 100
+            assert "qwen2.5:3b" in pulled_models
+    finally:
+        app.dependency_overrides.clear()
+        await test_engine.dispose()
+        srv.shutdown()
+        srv.server_close()
+
+
+
+

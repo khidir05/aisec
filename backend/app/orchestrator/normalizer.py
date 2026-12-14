@@ -117,7 +117,9 @@ class ReportNormalizer:
 
         perf_score = "not_tested"
         if metrics_out:
-            if any(not m.thresholds_passed or m.error_rate_percent >= 10.0 for m in metrics_out):
+            if all(m.total_requests == 0 for m in metrics_out):
+                perf_score = "no_data"
+            elif any(not m.thresholds_passed or m.error_rate_percent >= 10.0 for m in metrics_out):
                 perf_score = "degraded_under_load"
             elif any(m.p95_latency_ms > 800 for m in metrics_out):
                 perf_score = "moderate_latency"

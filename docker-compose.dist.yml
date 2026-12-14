@@ -170,9 +170,21 @@ services:
     networks:
       - aisec-net
 
+  ollama:
+    image: ollama/ollama:latest
+    container_name: aisec-ollama
+    profiles: ["local-ai"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - aisec-net
+
 volumes:
   postgres_data:
   redis_data:
+  ollama_data:
 
 networks:
   aisec-net:

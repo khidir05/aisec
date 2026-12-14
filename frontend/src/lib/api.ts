@@ -1,6 +1,9 @@
 import type {
   AIConfig,
   AppSettingsData,
+  LocalAiInstallState,
+  LocalAiPullState,
+  LocalAiStatusData,
   PretestReportConfig,
   ProjectCredentialItem,
   ProjectItem,
@@ -180,6 +183,25 @@ export const api = {
   }) => apiFetch<AppSettingsData>("/api/settings", { method: "PUT", body: JSON.stringify(payload) }),
   testAiConnection: (payload: AIConfig) =>
     apiFetch<{ ok: boolean; detail: string }>("/api/settings/test-ai", { method: "POST", body: JSON.stringify(payload) }),
+  getLocalAiStatus: (baseUrl?: string) =>
+    apiFetch<LocalAiStatusData>(`/api/ai/local/status${baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : ""}`),
+  pullLocalAiModel: (model: string, baseUrl?: string) =>
+    apiFetch<LocalAiPullState>("/api/ai/local/pull", {
+      method: "POST",
+      body: JSON.stringify({ model, base_url: baseUrl || undefined }),
+    }),
+  getLocalAiPullStatus: () =>
+    apiFetch<{ pull_state: LocalAiPullState; install_state: LocalAiInstallState }>("/api/ai/local/pull/status"),
+  installLocalAiRuntime: (baseUrl?: string) =>
+    apiFetch<{
+      ok: boolean;
+      action: string;
+      detail?: string;
+      supported_in_container?: boolean;
+      setup_commands?: Record<string, string>;
+      install_state?: LocalAiInstallState;
+      ollama?: LocalAiStatusData["ollama"];
+    }>(`/api/ai/local/install${baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : ""}`, { method: "POST" }),
   getProxyStatus: () =>
     apiFetch<{ online: boolean; proxy_port: number; detail: unknown }>("/api/proxy/status"),
   clearProxyTraffic: () =>

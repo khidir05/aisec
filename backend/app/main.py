@@ -19,6 +19,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.provider import AIProvider
+from app.core.ai_local import get_pull_status, install_or_start_ollama, probe_local_ai, start_ollama_pull
 from app.core.config import get_settings
 from app.core.cpu_guard import CpuGovernor, sample_system_cpu_percent
 from app.core.events import event_hub
@@ -36,6 +37,7 @@ from app.schemas.finding import (
     AppSettingsUpdate,
     CrucialKeySubmitRequest,
     ExportDocumentRequest,
+    LocalAiPullRequest,
     ReplayRequestPayload,
     SecretMode,
     StartScanRequest,
@@ -650,6 +652,43 @@ async def get_system_resources(db: AsyncSession = Depends(get_db)) -> dict[str, 
 async def test_ai_endpoint(req: AIConfigSchema) -> dict[str, Any]:
     provider = AIProvider(base_url=req.base_url, api_key=req.api_key, model=req.model, temperature=req.temperature)
     return await provider.test_connection()
+
+
+@app.get("/api/ai/local/status")
+async def get_local_ai_status(base_url: str | None = None, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    effective_url = (base_url or "").strip()
+    if not effective_url:
+        row = await db.get(AppSettings, 1)
+        effective_url = row.ai_base_url if row and row.ai_base_url else settings.AI_DEFAULT_BASE_URL
+    return await probe_local_ai(effective_url)
+
+
+@app.post("/api/ai/local/pull")
+async def pull_local_ai_model(req: LocalAiPullRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    effective_url = (req.base_url or "").strip()
+    if not effective_url:
+        row = await db.get(AppSettings, 1)
+        effective_url = row.ai_base_url if row and row.ai_base_url else settings.AI_DEFAULT_BASE_URL
+    try:
+        return await start_ollama_pull(req.model, configured_base_url=effective_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/ai/local/pull/status")
+async def get_local_ai_pull_status() -> dict[str, Any]:
+    return get_pull_status()
+
+
+@app.post("/api/ai/local/install")
+async def install_local_ai_runtime(base_url: str | None = None, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    effective_url = (base_url or "").strip()
+    if not effective_url:
+        row = await db.get(AppSettings, 1)
+        effective_url = row.ai_base_url if row and row.ai_base_url else settings.AI_DEFAULT_BASE_URL
+    return await install_or_start_ollama(effective_url)
 
 
 # ---------------------------------------------------------------------------

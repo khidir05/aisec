@@ -4,7 +4,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
-import type { ProjectCredentialItem, ProjectItem, ReportFormat, SecretMode } from "@/lib/types";
+import { AiModelSelector } from "@/components/AiModelSelector";
+import type { LocalAiStatusData, ProjectCredentialItem, ProjectItem, ReportFormat, SecretMode } from "@/lib/types";
 
 const ALL_SECTIONS = [
   { id: "executive_summary", label: "Executive Summary" },
@@ -47,6 +48,7 @@ export default function NewScanPage() {
   const [autoExport, setAutoExport] = useState(false);
   const [aiBaseUrl, setAiBaseUrl] = useState("http://host.docker.internal:11434/v1");
   const [aiModel, setAiModel] = useState("llama3.1");
+  const [localAiStatus, setLocalAiStatus] = useState<LocalAiStatusData | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,6 +62,7 @@ export default function NewScanPage() {
         setReportLanguage(s.default_language);
         setReportFormat(s.default_format);
         if (s.default_sections?.length) setSections(s.default_sections);
+        api.getLocalAiStatus(s.ai_base_url).then(setLocalAiStatus).catch(() => {});
       })
       .catch(() => {});
 
@@ -278,9 +281,16 @@ export default function NewScanPage() {
             </label>
           </div>
           {enableK6 && (
-            <p className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
-              Load step plan: {k6Vus} max concurrent users reached in {k6Steps} step(s) (+{Math.max(1, Math.round(k6Vus / Math.max(1, k6Steps)))} VUs/step, ~{Math.max(1, Math.round(Math.max(k6Steps, k6Duration) / Math.max(1, k6Steps)))}s/step).
-            </p>
+            <div className="space-y-1">
+              <p className="font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                Load step plan: {k6Vus} max concurrent users reached in {k6Steps} step(s) (+{Math.max(1, Math.round(k6Vus / Math.max(1, k6Steps)))} VUs/step, ~{Math.max(1, Math.round(Math.max(k6Steps, k6Duration) / Math.max(1, k6Steps)))}s/step, effective duration {Math.max(k6Steps, k6Duration)}s).
+              </p>
+              {k6Duration < k6Steps * 2 && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  Tip: Increase Total Load Duration to at least {Math.min(600, k6Steps * 2)}s ({k6Steps} steps x 2s/step) so each concurrent VU tier has enough time to collect accurate requests and latency metrics.
+                </p>
+              )}
+            </div>
           )}
         </div>
 
@@ -409,16 +419,19 @@ export default function NewScanPage() {
               <option value="en">English</option>
             </select>
           </label>
-          <label className="block text-xs font-medium">
-            AI Model Name
-            <input
-              type="text"
-              value={aiModel}
-              onChange={(e) => setAiModel(e.target.value)}
-              placeholder="llama3.1 / gpt-4o-mini"
-              className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-            />
-          </label>
+          <AiModelSelector
+            label="AI Model"
+            value={aiModel}
+            onChange={setAiModel}
+            baseUrl={aiBaseUrl}
+            localStatus={localAiStatus}
+            onStatusRefresh={async () => {
+              try {
+                setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
+              } catch {}
+            }}
+            allowPull={true}
+          />
         </div>
 
         <label className="flex min-h-[44px] items-center gap-2 text-sm">
