@@ -127,7 +127,7 @@ export function AiModelSelector({
           className="mt-1 w-full min-h-[40px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
         >
           {installedModels.length > 0 && (
-            <optgroup label="Installed Local Models">
+            <optgroup label="Installed Models (Ready to Use)">
               {installedModels.map((m) => (
                 <option key={`inst:${m.name}`} value={m.name}>
                   {m.name} (Installed{m.size_label && m.size_label !== "0 B" ? ` - ${m.size_label}` : ""})
@@ -136,7 +136,7 @@ export function AiModelSelector({
             </optgroup>
           )}
 
-          <optgroup label="Recommended Local AI Catalog (Ollama)">
+          <optgroup label="Ollama Model Catalog (Requires Ollama Engine)">
             {catalogModels.map((c) => (
               <option key={`cat:${c.id}`} value={c.id}>
                 {c.label} [{c.installed ? "Installed" : c.size_hint}]
@@ -144,7 +144,7 @@ export function AiModelSelector({
             ))}
           </optgroup>
 
-          <option value={NO_LISTED_OPTION}>No Listed (Other Local AI / Install via Terminal)...</option>
+          <option value={NO_LISTED_OPTION}>No Listed (Install Other Local AI via Terminal)...</option>
           <option value={CUSTOM_OPTION}>Custom / Cloud Model Name (OpenAI, Gemini, Claude)...</option>
         </select>
       </label>
@@ -181,13 +181,23 @@ export function AiModelSelector({
               className={`rounded px-1.5 py-0.5 font-mono font-semibold ${
                 isSelectedInstalled
                   ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
-                  : "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200"
+                  : localStatus?.ollama.running
+                  ? "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200"
+                  : "bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
               }`}
             >
-              {isSelectedInstalled ? "Installed Locally" : "Not Installed Locally"}
+              {isSelectedInstalled
+                ? "Model Installed"
+                : localStatus?.ollama.running
+                ? "Not Downloaded Yet"
+                : "Requires Ollama Engine (Step 1)"}
             </span>
             <span className="text-slate-600 dark:text-slate-400">
-              {selectedCatalogItem.size_hint} ({selectedCatalogItem.recommended_for})
+              {isSelectedInstalled
+                ? `${selectedCatalogItem.size_hint} ready in Ollama`
+                : localStatus?.ollama.running
+                ? `${selectedCatalogItem.size_hint} - Click Download Model to pull via Ollama`
+                : `${selectedCatalogItem.size_hint} - Connect Ollama in Step 1 first`}
             </span>
           </div>
 
@@ -199,8 +209,8 @@ export function AiModelSelector({
               className="rounded bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
             >
               {pullState?.active && pullState.model === value.trim()
-                ? `Pulling ${pullState.percent}%...`
-                : `Install / Pull ${value.trim()}`}
+                ? `Downloading ${pullState.percent}%...`
+                : `Download Model (${value.trim()})`}
             </button>
           )}
         </div>
