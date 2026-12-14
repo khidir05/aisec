@@ -20,18 +20,25 @@ MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$")
 
 RECOMMENDED_LOCAL_MODELS: list[dict[str, str]] = [
     {
+        "id": "qwen3:8b",
+        "label": "Qwen 3 (8B) - Latest Reasoning & Chat",
+        "family": "qwen3",
+        "size_hint": "~5.2 GB",
+        "recommended_for": "Top-tier local report analysis",
+    },
+    {
+        "id": "qwen2.5:7b",
+        "label": "Qwen 2.5 (7B) - Recommended Security AI",
+        "family": "qwen2.5",
+        "size_hint": "~4.7 GB",
+        "recommended_for": "Balanced reasoning & Bahasa/English reporting",
+    },
+    {
         "id": "qwen2.5:3b",
         "label": "Qwen 2.5 (3B) - Fast Lightweight",
         "family": "qwen2.5",
         "size_hint": "~1.9 GB",
-        "recommended_for": "Low-RAM laptops & quick report drafts",
-    },
-    {
-        "id": "qwen2.5:7b",
-        "label": "Qwen 2.5 (7B) - Recommended Local Security AI",
-        "family": "qwen2.5",
-        "size_hint": "~4.7 GB",
-        "recommended_for": "Balanced reasoning & Bahasa/English reporting",
+        "recommended_for": "Low-RAM laptops & quick drafts",
     },
     {
         "id": "qwen2.5-coder:7b",
@@ -41,11 +48,11 @@ RECOMMENDED_LOCAL_MODELS: list[dict[str, str]] = [
         "recommended_for": "Exploit evidence & secure code remediation",
     },
     {
-        "id": "qwen2.5:14b",
-        "label": "Qwen 2.5 (14B) - High Accuracy",
-        "family": "qwen2.5",
-        "size_hint": "~9.0 GB",
-        "recommended_for": "16GB+ VRAM / 24GB+ RAM workstations",
+        "id": "deepseek-r1:7b",
+        "label": "DeepSeek R1 (7B) - Deep Reasoning",
+        "family": "deepseek-r1",
+        "size_hint": "~4.7 GB",
+        "recommended_for": "Step-by-step vulnerability triage",
     },
     {
         "id": "llama3.2:3b",
@@ -62,25 +69,18 @@ RECOMMENDED_LOCAL_MODELS: list[dict[str, str]] = [
         "recommended_for": "General security report synthesis",
     },
     {
-        "id": "deepseek-r1:7b",
-        "label": "DeepSeek R1 (7B) - Deep Reasoning",
-        "family": "deepseek-r1",
-        "size_hint": "~4.7 GB",
-        "recommended_for": "Step-by-step triage reasoning",
+        "id": "gemma3:4b",
+        "label": "Gemma 3 (4B) - Compact Google AI",
+        "family": "gemma3",
+        "size_hint": "~3.3 GB",
+        "recommended_for": "Efficient structured summaries",
     },
     {
         "id": "mistral:7b",
         "label": "Mistral (7B)",
         "family": "mistral",
         "size_hint": "~4.1 GB",
-        "recommended_for": "Concise English summaries",
-    },
-    {
-        "id": "gemma2:9b",
-        "label": "Gemma 2 (9B)",
-        "family": "gemma2",
-        "size_hint": "~5.4 GB",
-        "recommended_for": "Structured technical writing",
+        "recommended_for": "Concise technical writing",
     },
 ]
 
@@ -314,8 +314,16 @@ async def start_ollama_pull(model_name: str, configured_base_url: str = "") -> d
 
     probe = await probe_local_ai(configured_base_url)
     ollama_url = probe["ollama"]["url"]
+    if not ollama_url and not probe["environment"]["in_docker"] and shutil.which("ollama"):
+        start_res = await install_or_start_ollama(configured_base_url)
+        ollama_url = (start_res.get("ollama") or {}).get("url")
     if not ollama_url:
-        raise RuntimeError("No running Ollama server detected. Start or install Ollama first.")
+        if probe["environment"]["in_docker"]:
+            raise RuntimeError(
+                "Ollama server not reachable at host.docker.internal:11434 or ollama:11434. "
+                "Start it via 'docker compose --profile local-ai up -d ollama' on your host, or use 'No Listed' terminal."
+            )
+        raise RuntimeError("No running Ollama server detected. Install or start Ollama first, or use 'No Listed' terminal.")
 
     async with _PULL_LOCK:
         if _PULL_STATE.get("active"):
