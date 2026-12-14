@@ -442,7 +442,11 @@ export default function SettingsPage() {
                     localStatus={localAiStatus}
                     onStatusRefresh={async () => {
                       try {
-                        setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
+                        const res = await api.getLocalAiStatus(aiBaseUrl);
+                        setLocalAiStatus(res);
+                        if (res.ollama.running && res.ollama.openai_base_url) {
+                          setAiBaseUrl(res.ollama.openai_base_url);
+                        }
                       } catch {}
                     }}
                     allowPull={true}
@@ -455,7 +459,11 @@ export default function SettingsPage() {
                       onClose={() => setShowNoListedTerminal(false)}
                       onAiChanged={async () => {
                         try {
-                          setLocalAiStatus(await api.getLocalAiStatus(aiBaseUrl));
+                          const res = await api.getLocalAiStatus(aiBaseUrl);
+                          setLocalAiStatus(res);
+                          if (res.ollama.running && res.ollama.openai_base_url) {
+                            setAiBaseUrl(res.ollama.openai_base_url);
+                          }
                         } catch {}
                       }}
                     />

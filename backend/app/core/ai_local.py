@@ -137,7 +137,7 @@ def _is_local_or_private_endpoint(base_url: str) -> bool:
         host = (urlparse(base_url).hostname or "").lower()
     except Exception:
         return False
-    return host in {"localhost", "127.0.0.1", "host.docker.internal", "ollama", "::1"} or host.startswith("192.168.") or host.startswith("10.")
+    return host in {"localhost", "127.0.0.1", "host.docker.internal", "ollama", "backend", "::1"} or host.startswith("192.168.") or host.startswith("10.")
 
 
 def _ollama_candidate_roots(configured_base_url: str = "") -> list[str]:
@@ -151,6 +151,7 @@ def _ollama_candidate_roots(configured_base_url: str = "") -> list[str]:
         "http://host.docker.internal:11434",
         "http://127.0.0.1:11434",
         "http://localhost:11434",
+        "http://backend:11434",
     ):
         if default_root not in candidates:
             candidates.append(default_root)
@@ -273,19 +274,22 @@ async def probe_local_ai(configured_base_url: str = "") -> dict[str, Any]:
     ollama_installed = ollama_running or cli_installed
     ollama_version = active_ollama["version"] if active_ollama else cli_version
     ollama_url = active_ollama["root"] if active_ollama else None
+    worker_reachable_url = ollama_url
+    if in_docker and ollama_url in {"http://127.0.0.1:11434", "http://localhost:11434"}:
+        worker_reachable_url = "http://backend:11434"
 
     return {
         "environment": {
             "in_docker": in_docker,
             "platform": sys.platform,
-            "can_auto_install_runtime": not in_docker,
+            "can_auto_install_runtime": bool(cli_installed or sys.platform.startswith("linux") or (sys.platform == "win32" and shutil.which("winget"))),
         },
         "ollama": {
             "installed": ollama_installed,
             "running": ollama_running,
             "version": ollama_version,
             "url": ollama_url,
-            "openai_base_url": f"{ollama_url}/v1" if ollama_url else None,
+            "openai_base_url": f"{worker_reachable_url}/v1" if worker_reachable_url else None,
             "cli_detected": cli_installed,
             "checked_roots": roots,
         },
@@ -305,25 +309,103 @@ def get_pull_status() -> dict[str, Any]:
     return {"pull_state": dict(_PULL_STATE), "install_state": dict(_INSTALL_STATE)}
 
 
+async def _spawn_ollama_daemon() -> dict[str, Any] | None:
+    cli = shutil.which("ollama")
+    if not cli:
+        return None
+    env = os.environ.copy()
+    env["OLLAMA_HOST"] = "0.0.0.0:11434"
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": env,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+    subprocess.Popen([cli, "serve"], **popen_kwargs)
+    for _ in range(30):
+        await asyncio.sleep(0.5)
+        recheck = await _probe_single_ollama("http://127.0.0.1:11434")
+        if recheck:
+            return recheck
+    return None
+
+
+async def _ensure_ollama_running(configured_base_url: str = "", progress_cb: Any = None) -> str:
+    """Ensure an Ollama server is reachable; auto-installs/starts Ollama if absent when possible."""
+    probe = await probe_local_ai(configured_base_url)
+    if probe["ollama"]["url"]:
+        return str(probe["ollama"]["url"])
+
+    if shutil.which("ollama"):
+        if progress_cb:
+            progress_cb("starting Ollama runtime...", 2)
+        started = await _spawn_ollama_daemon()
+        if started:
+            return str(started["root"])
+
+    if sys.platform.startswith("linux") and shutil.which("curl") and shutil.which("sh"):
+        if progress_cb:
+            progress_cb("installing Ollama runtime...", 3)
+        install_script = (
+            "if ! command -v zstd >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && [ \"$(id -u)\" = \"0\" ]; then "
+            "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends zstd; fi; "
+            "curl -fsSL https://ollama.com/install.sh | sh"
+        )
+        proc = await asyncio.create_subprocess_exec(
+            "sh",
+            "-c",
+            install_script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
+        if proc.returncode != 0:
+            out_txt = out_b.decode("utf-8", errors="replace")[-500:]
+            raise RuntimeError(f"Failed installing Ollama runtime (exit {proc.returncode}): {out_txt}")
+        if progress_cb:
+            progress_cb("starting Ollama runtime...", 5)
+        started = await _spawn_ollama_daemon()
+        if started:
+            return str(started["root"])
+        raise RuntimeError("Ollama was installed, but failed to bind port 11434 cleanly.")
+
+    if sys.platform == "win32" and shutil.which("winget"):
+        if progress_cb:
+            progress_cb("installing Ollama via winget...", 3)
+        proc = await asyncio.create_subprocess_exec(
+            "winget",
+            "install",
+            "-e",
+            "--id",
+            "Ollama.Ollama",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
+        if proc.returncode != 0:
+            raise RuntimeError(f"winget Ollama install failed: {out_b.decode('utf-8', errors='replace')[-400:]}")
+        started = await _spawn_ollama_daemon()
+        if started:
+            return str(started["root"])
+
+    raise RuntimeError(
+        "Ollama runtime is not reachable and could not be auto-installed in this environment. "
+        "Start Ollama or use 'No Listed' terminal."
+    )
+
+
 async def start_ollama_pull(model_name: str, configured_base_url: str = "") -> dict[str, Any]:
-    """Start pulling a model via Ollama HTTP /api/pull in a background task."""
+    """Ensure Ollama is available (auto-installing/starting if needed) and pull a model in background."""
     global _PULL_TASK
     clean_model = (model_name or "").strip()
     if not MODEL_NAME_RE.match(clean_model):
         raise ValueError("Invalid model name format. Use e.g. 'qwen2.5:7b' or 'llama3.1'.")
-
-    probe = await probe_local_ai(configured_base_url)
-    ollama_url = probe["ollama"]["url"]
-    if not ollama_url and not probe["environment"]["in_docker"] and shutil.which("ollama"):
-        start_res = await install_or_start_ollama(configured_base_url)
-        ollama_url = (start_res.get("ollama") or {}).get("url")
-    if not ollama_url:
-        if probe["environment"]["in_docker"]:
-            raise RuntimeError(
-                "Ollama server not reachable at host.docker.internal:11434 or ollama:11434. "
-                "Start it via 'docker compose --profile local-ai up -d ollama' on your host, or use 'No Listed' terminal."
-            )
-        raise RuntimeError("No running Ollama server detected. Install or start Ollama first, or use 'No Listed' terminal.")
 
     async with _PULL_LOCK:
         if _PULL_STATE.get("active"):
@@ -333,17 +415,22 @@ async def start_ollama_pull(model_name: str, configured_base_url: str = "") -> d
             {
                 "active": True,
                 "model": clean_model,
-                "status": "starting pull",
+                "status": "checking local AI runtime...",
                 "completed_bytes": 0,
                 "total_bytes": 0,
-                "percent": 0,
+                "percent": 1,
                 "error": None,
                 "finished_at": None,
             }
         )
 
+        def _update_prog(msg: str, pct: int) -> None:
+            _PULL_STATE.update({"status": msg, "percent": pct})
+
         async def _pull_worker() -> None:
             try:
+                ollama_url = await _ensure_ollama_running(configured_base_url, progress_cb=_update_prog)
+                _PULL_STATE.update({"status": f"pulling {clean_model}...", "percent": max(5, _PULL_STATE["percent"])})
                 async with httpx.AsyncClient(timeout=httpx.Timeout(1800.0, connect=5.0)) as client:
                     async with client.stream(
                         "POST",
@@ -398,49 +485,36 @@ async def start_ollama_pull(model_name: str, configured_base_url: str = "") -> d
 
 
 async def install_or_start_ollama(configured_base_url: str = "") -> dict[str, Any]:
-    """Start Ollama if CLI exists on direct host, or run OS installer when not inside Docker."""
+    """Start Ollama if CLI exists, or run OS installer cleanly when missing."""
     global _INSTALL_TASK
     probe = await probe_local_ai(configured_base_url)
     if probe["ollama"]["running"]:
         return {"ok": True, "action": "already_running", "ollama": probe["ollama"], "install_state": dict(_INSTALL_STATE)}
 
-    if probe["environment"]["in_docker"]:
-        return {
-            "ok": False,
-            "supported_in_container": False,
-            "action": "manual_host_or_compose",
-            "detail": "aisec is running inside a Docker container and cannot install systemd services directly on the host OS. Start the bundled Ollama service or install Ollama on your host.",
-            "setup_commands": probe["setup_commands"],
-            "install_state": dict(_INSTALL_STATE),
-        }
-
     if _INSTALL_STATE.get("active"):
         return {"ok": True, "action": "in_progress", "install_state": dict(_INSTALL_STATE)}
 
-    cli = shutil.which("ollama")
-    if cli:
-        popen_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-        }
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-        else:
-            popen_kwargs["start_new_session"] = True
-        subprocess.Popen([cli, "serve"], **popen_kwargs)
-        for _ in range(10):
-            await asyncio.sleep(0.4)
-            recheck = await _probe_single_ollama("http://127.0.0.1:11434")
-            if recheck:
-                return {"ok": True, "action": "started", "ollama": {"installed": True, "running": True, "version": recheck["version"], "url": recheck["root"]}}
+    if shutil.which("ollama"):
+        recheck = await _spawn_ollama_daemon()
+        if recheck:
+            return {
+                "ok": True,
+                "action": "started",
+                "ollama": {"installed": True, "running": True, "version": recheck["version"], "url": recheck["root"]},
+            }
         return {"ok": True, "action": "start_requested", "detail": "Launched 'ollama serve'; refresh detection in a few seconds."}
 
     if sys.platform == "win32" and shutil.which("winget"):
         cmd = ["winget", "install", "-e", "--id", "Ollama.Ollama", "--accept-source-agreements", "--accept-package-agreements"]
         method = "winget"
     elif sys.platform.startswith("linux") and shutil.which("curl") and shutil.which("sh"):
-        cmd = ["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"]
+        cmd = [
+            "sh",
+            "-c",
+            "if ! command -v zstd >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && [ \"$(id -u)\" = \"0\" ]; then "
+            "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends zstd; fi; "
+            "curl -fsSL https://ollama.com/install.sh | sh",
+        ]
         method = "official_install_sh"
     else:
         return {
@@ -473,6 +547,7 @@ async def install_or_start_ollama(configured_base_url: str = "") -> dict[str, An
             out_txt = out_b.decode("utf-8", errors="replace")[-2000:]
             if proc.returncode != 0:
                 raise RuntimeError(f"Installer exited with code {proc.returncode}: {out_txt}")
+            await _spawn_ollama_daemon()
             _INSTALL_STATE.update(
                 {
                     "active": False,

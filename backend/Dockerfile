@@ -8,6 +8,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
+    zstd \
     libatomic1 \
     libgl1 \
     libegl1 \
