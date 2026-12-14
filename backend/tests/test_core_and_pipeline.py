@@ -2038,6 +2038,91 @@ async def test_local_ai_pull_never_auto_installs_ollama(monkeypatch):
         assert "Ollama" in res.json()["detail"]
 
 
+@pytest.mark.asyncio
+async def test_visual_browser_screencast_frames_and_novnc_capabilities(tmp_path):
+    """Verify Option 1 (CDP screencast frames), Option 2 (noVNC capability endpoint), and browser_view_mode persistence."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import httpx
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.core.events import event_hub
+    from app.core.scope_guard import ScopeGuard
+    from app.core.security import LogRedactor
+    from app.db.session import Base
+    from app.main import app, get_db
+    from app.runners.browser_crawler import PlaywrightBrowserCrawler
+
+    class SimplePageHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<!doctype html><html><body><h1>Visual Browser Demo</h1></body></html>")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), SimplePageHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/visual_test.db", future=True)
+    test_session_maker = async_sessionmaker(test_engine, expire_on_commit=False)
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async def override_get_db():
+        async with test_session_maker() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        captured: list[dict] = []
+
+        async def _sink(frame: dict) -> None:
+            captured.append(frame)
+            await event_hub.publish_browser_frame("scan_visual_demo", frame)
+
+        guard = ScopeGuard(target_url=f"http://127.0.0.1:{port}", authorization_confirmed=True)
+        crawler = PlaywrightBrowserCrawler(
+            scope_guard=guard,
+            redactor=LogRedactor(),
+            browser_view_mode="screencast",
+            frame_sink=_sink,
+        )
+        await crawler.crawl(max_pages=2)
+        assert len(captured) >= 1
+        assert captured[0]["mode"] == "screencast"
+        assert len(captured[0]["image_b64"]) > 100
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            f_res = await client.get("/api/scans/scan_visual_demo/browser-frame")
+            assert f_res.status_code == 200
+            assert f_res.json()["available"] is True
+            assert len(f_res.json()["image_b64"]) > 100
+
+            nv = await client.get("/api/browser/novnc/status")
+            assert nv.status_code == 200
+            assert "installed" in nv.json() and "missing_packages" in nv.json()
+
+            s1 = await client.put("/api/settings", json={"browser_view_mode": "screencast"})
+            assert s1.status_code == 200
+            assert s1.json()["browser_view_mode"] == "screencast"
+
+            s2 = await client.put("/api/settings", json={"browser_view_mode": "off"})
+            assert s2.status_code == 200
+            assert s2.json()["browser_view_mode"] == "off"
+    finally:
+        app.dependency_overrides.clear()
+        await test_engine.dispose()
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 

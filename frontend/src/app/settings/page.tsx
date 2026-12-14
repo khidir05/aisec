@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { api, getAdminToken, setAdminToken } from "@/lib/api";
 import { LocalAiTerminal } from "@/components/LocalAiTerminal";
-import type { LocalAiStatusData, ProjectCredentialItem, ProjectItem, ReportFormat, SystemResourcesData } from "@/lib/types";
+import type { LocalAiStatusData, NovncCapabilitiesData, ProjectCredentialItem, ProjectItem, ReportFormat, SystemResourcesData } from "@/lib/types";
 
 export default function SettingsPage() {
   const [aiBaseUrl, setAiBaseUrl] = useState("http://host.docker.internal:11434/v1");
@@ -15,6 +15,9 @@ export default function SettingsPage() {
   const [redactSensitiveData, setRedactSensitiveData] = useState(true);
   const [maxCpuPercent, setMaxCpuPercent] = useState(90);
   const [gpuMode, setGpuMode] = useState<"auto" | "gpu" | "cpu">("auto");
+  const [browserViewMode, setBrowserViewMode] = useState<"off" | "screencast" | "novnc">("off");
+  const [novncCaps, setNovncCaps] = useState<NovncCapabilitiesData | null>(null);
+  const [novncMsg, setNovncMsg] = useState<string | null>(null);
   const [sysResources, setSysResources] = useState<SystemResourcesData | null>(null);
   const [localAiStatus, setLocalAiStatus] = useState<LocalAiStatusData | null>(null);
   const [localAiBusy, setLocalAiBusy] = useState(false);
@@ -46,12 +49,19 @@ export default function SettingsPage() {
       setRedactSensitiveData(s.redact_sensitive_data ?? true);
       setMaxCpuPercent(s.max_cpu_percent ?? 90);
       setGpuMode(s.gpu_mode || "auto");
+      setBrowserViewMode(s.browser_view_mode || "off");
 
       try {
         const res = await api.getSystemResources();
         setSysResources(res);
       } catch {
         setSysResources(null);
+      }
+
+      try {
+        setNovncCaps(await api.getNovncStatus());
+      } catch {
+        setNovncCaps(null);
       }
 
       try {
@@ -105,11 +115,13 @@ export default function SettingsPage() {
         redact_sensitive_data: redactSensitiveData,
         max_cpu_percent: maxCpuPercent,
         gpu_mode: gpuMode,
+        browser_view_mode: browserViewMode,
       });
       setHasApiKey(updated.has_api_key);
       setRedactSensitiveData(updated.redact_sensitive_data ?? true);
       setMaxCpuPercent(updated.max_cpu_percent ?? 90);
       setGpuMode(updated.gpu_mode || "auto");
+      setBrowserViewMode(updated.browser_view_mode || "off");
       setAiApiKey("");
       try {
         const res = await api.getSystemResources();
@@ -568,6 +580,105 @@ export default function SettingsPage() {
                 Offloads Chromium browser rendering, WebGL, and compositing to Intel Iris, NVIDIA, or AMD GPUs with automatic CPU fallback if unavailable.
               </span>
             </label>
+          </div>
+        </fieldset>
+
+        <fieldset className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-3">
+          <legend className="px-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+            Visual Browser Monitor (Chromium)
+          </legend>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label className="block space-y-1">
+              <span className="text-xs font-medium">Chromium Visual Mode</span>
+              <select
+                aria-label="Chromium Visual Mode"
+                value={browserViewMode}
+                onChange={(e) => setBrowserViewMode(e.target.value as "off" | "screencast" | "novnc")}
+                className="w-full min-h-[44px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+              >
+                <option value="off">Off (Headless Only - Fastest, 0 Extra Overhead)</option>
+                <option value="screencast">Option 1: Live Visual Stream (Lightweight CDP Viewport)</option>
+                <option value="novnc">Option 2: Interactive Chromium (noVNC Remote Desktop)</option>
+              </select>
+              <span className="block text-xs text-slate-600 dark:text-slate-400">
+                Choose whether Playwright runs hidden or streams live Chromium visuals into the Live Browser tab during scans.
+              </span>
+            </label>
+
+            <div className="flex flex-col justify-center space-y-2 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 text-xs">
+              {browserViewMode === "off" && (
+                <span className="text-slate-600 dark:text-slate-400">
+                  Headless mode active: fastest execution with zero extra bandwidth or packages.
+                </span>
+              )}
+              {browserViewMode === "screencast" && (
+                <>
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-emerald-100 px-2 py-0.5 font-mono font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                      Built-in Ready
+                    </span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">0 Extra Packages</span>
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-400">
+                    Streams compressed live browser frames (~2 FPS) over WebSocket to the Live Browser tab in scan details.
+                  </p>
+                </>
+              )}
+              {browserViewMode === "novnc" && (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      Interactive noVNC Status:{" "}
+                      {novncCaps?.installed ? (
+                        <span className="rounded bg-emerald-100 px-2 py-0.5 font-mono text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                          Installed
+                        </span>
+                      ) : novncCaps?.supports_native_desktop ? (
+                        <span className="rounded bg-emerald-100 px-2 py-0.5 font-mono text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                          Native Desktop GUI
+                        </span>
+                      ) : (
+                        <span className="rounded bg-amber-100 px-2 py-0.5 font-mono text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                          Not Installed (~50 MB Optional)
+                        </span>
+                      )}
+                    </span>
+
+                    {novncCaps && !novncCaps.installed && !novncCaps.supports_native_desktop && (
+                      <button
+                        type="button"
+                        disabled={Boolean(novncCaps.install_state?.active)}
+                        onClick={async () => {
+                          setNovncMsg(null);
+                          try {
+                            const res = await api.installNovnc();
+                            setNovncMsg(res.detail || `noVNC install status: ${res.action}. Refreshing...`);
+                            setTimeout(async () => {
+                              try {
+                                setNovncCaps(await api.getNovncStatus());
+                              } catch {}
+                            }, 2000);
+                          } catch (err) {
+                            setNovncMsg(err instanceof Error ? err.message : "Failed to install noVNC.");
+                          }
+                        }}
+                        className="rounded bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
+                      >
+                        {novncCaps.install_state?.active ? "Installing..." : "Install Interactive noVNC"}
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-400">
+                    Launches a clickable virtual Chromium desktop (Xvfb + x11vnc + noVNC) only when chosen here, keeping initial install slim.
+                  </p>
+                  {novncMsg && (
+                    <div className="rounded border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                      {novncMsg}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           </div>
         </fieldset>
 

@@ -38,6 +38,8 @@ class ZapRunner(BaseRunner):
         log_sink: LogSink | None = None,
         max_cpu_percent: int | None = None,
         gpu_mode: str | None = None,
+        browser_view_mode: str | None = None,
+        frame_sink: Any = None,
     ) -> None:
         super().__init__(redactor, log_sink)
         settings = get_settings()
@@ -45,6 +47,8 @@ class ZapRunner(BaseRunner):
         self.api_key = settings.ZAP_API_KEY
         self.max_cpu_percent = max_cpu_percent if max_cpu_percent is not None else settings.AISEC_MAX_CPU_PERCENT
         self.gpu_mode = gpu_mode or settings.AISEC_GPU_MODE
+        self.browser_view_mode = browser_view_mode or settings.AISEC_BROWSER_VIEW_MODE
+        self.frame_sink = frame_sink
         self.cpu_governor = CpuGovernor(max_cpu_percent=self.max_cpu_percent)
 
     async def stop_all_scans(self, client: httpx.AsyncClient | None = None) -> None:
@@ -289,6 +293,8 @@ class ZapRunner(BaseRunner):
             source_tool="playwright",
             max_cpu_percent=self.max_cpu_percent,
             gpu_mode=self.gpu_mode,
+            browser_view_mode=self.browser_view_mode,
+            frame_sink=self.frame_sink,
         )
         b_res = await browser.crawl(
             seed_urls=seed_urls,

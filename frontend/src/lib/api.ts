@@ -1,10 +1,12 @@
 import type {
   AIConfig,
   AppSettingsData,
+  BrowserFrameEvent,
   LocalAiInstallState,
   LocalAiPullState,
   LocalAiStatusData,
   LocalAiTerminalStatus,
+  NovncCapabilitiesData,
   PretestReportConfig,
   ProjectCredentialItem,
   ProjectItem,
@@ -181,7 +183,29 @@ export const api = {
     redact_sensitive_data?: boolean;
     max_cpu_percent?: number;
     gpu_mode?: "auto" | "gpu" | "cpu";
+    browser_view_mode?: "off" | "screencast" | "novnc";
   }) => apiFetch<AppSettingsData>("/api/settings", { method: "PUT", body: JSON.stringify(payload) }),
+  getScanBrowserFrame: (scanId: string) => apiFetch<BrowserFrameEvent>(`/api/scans/${scanId}/browser-frame`),
+  getNovncStatus: () => apiFetch<NovncCapabilitiesData>("/api/browser/novnc/status"),
+  installNovnc: () =>
+    apiFetch<{ ok: boolean; action: string; detail?: string; capabilities?: NovncCapabilitiesData; install_state?: NovncCapabilitiesData["install_state"] }>(
+      "/api/browser/novnc/install",
+      { method: "POST" }
+    ),
+  novncWsParams: (): string => {
+    const base = getWsBase();
+    const tok = getAdminToken();
+    try {
+      const parsed = new URL(base);
+      const encrypt = parsed.protocol === "wss:" ? "1" : "0";
+      const port = parsed.port || (encrypt === "1" ? "443" : "80");
+      const rawPath = tok ? `ws/browser/novnc?token=${encodeURIComponent(tok)}` : "ws/browser/novnc";
+      return `autoconnect=1&resize=scale&encrypt=${encrypt}&host=${encodeURIComponent(parsed.hostname)}&port=${encodeURIComponent(port)}&path=${encodeURIComponent(rawPath)}`;
+    } catch {
+      const rawPath = tok ? `ws/browser/novnc?token=${encodeURIComponent(tok)}` : "ws/browser/novnc";
+      return `autoconnect=1&resize=scale&path=${encodeURIComponent(rawPath)}`;
+    }
+  },
   testAiConnection: (payload: AIConfig) =>
     apiFetch<{ ok: boolean; detail: string }>("/api/settings/test-ai", { method: "POST", body: JSON.stringify(payload) }),
   getLocalAiStatus: (baseUrl?: string) =>

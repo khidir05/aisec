@@ -157,6 +157,7 @@ class AppSettings(Base):
     redact_sensitive_data: Mapped[bool] = mapped_column(Boolean, default=True)
     max_cpu_percent: Mapped[int] = mapped_column(Integer, default=90)
     gpu_mode: Mapped[str] = mapped_column(String(16), default="auto")
+    browser_view_mode: Mapped[str] = mapped_column(String(20), default="off")
     default_sections: Mapped[list[str]] = mapped_column(
         JSON,
         default=lambda: [

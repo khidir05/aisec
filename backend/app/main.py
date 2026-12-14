@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +29,7 @@ from app.core.ai_local import (
     start_ollama_pull,
     stop_terminal_command,
 )
+from app.core.browser_visual import get_novnc_capabilities, install_novnc_runtime, resolve_novnc_upstream
 from app.core.config import get_settings
 from app.core.cpu_guard import CpuGovernor, sample_system_cpu_percent
 from app.core.events import event_hub
@@ -52,7 +53,7 @@ from app.schemas.finding import (
     StartScanRequest,
     TerminalExecRequest,
 )
-from app.worker import dispatch_phase_1, dispatch_phase_2
+from app.worker import dispatch_install_novnc, dispatch_phase_1, dispatch_phase_2
 
 settings = get_settings()
 
@@ -597,6 +598,7 @@ async def get_app_settings(db: AsyncSession = Depends(get_db)) -> dict[str, Any]
         "redact_sensitive_data": bool(row.redact_sensitive_data if row.redact_sensitive_data is not None else True),
         "max_cpu_percent": int(row.max_cpu_percent if row.max_cpu_percent is not None else settings.AISEC_MAX_CPU_PERCENT),
         "gpu_mode": row.gpu_mode or settings.AISEC_GPU_MODE,
+        "browser_view_mode": getattr(row, "browser_view_mode", None) or settings.AISEC_BROWSER_VIEW_MODE,
     }
 
 
@@ -625,6 +627,8 @@ async def update_app_settings(req: AppSettingsUpdate, db: AsyncSession = Depends
         row.max_cpu_percent = max(25, min(100, int(req.max_cpu_percent)))
     if req.gpu_mode is not None:
         row.gpu_mode = req.gpu_mode
+    if req.browser_view_mode is not None:
+        row.browser_view_mode = req.browser_view_mode
 
     await db.commit()
     await db.refresh(row)
@@ -638,6 +642,7 @@ async def update_app_settings(req: AppSettingsUpdate, db: AsyncSession = Depends
         "redact_sensitive_data": bool(row.redact_sensitive_data if row.redact_sensitive_data is not None else True),
         "max_cpu_percent": int(row.max_cpu_percent if row.max_cpu_percent is not None else settings.AISEC_MAX_CPU_PERCENT),
         "gpu_mode": row.gpu_mode or settings.AISEC_GPU_MODE,
+        "browser_view_mode": getattr(row, "browser_view_mode", None) or settings.AISEC_BROWSER_VIEW_MODE,
     }
 
 
@@ -727,6 +732,105 @@ async def local_ai_terminal_stop() -> dict[str, Any]:
 @app.post("/api/ai/local/terminal/clear")
 async def local_ai_terminal_clear() -> dict[str, Any]:
     return clear_terminal_output(enabled=get_settings().AISEC_ENABLE_WEB_TERMINAL)
+
+
+# ---------------------------------------------------------------------------
+# Visual Browser Preview (Option 1: CDP Frames, Option 2: Optional noVNC)
+# ---------------------------------------------------------------------------
+@app.get("/api/scans/{scan_id}/browser-frame")
+async def get_scan_browser_frame(scan_id: str) -> dict[str, Any]:
+    frame = await event_hub.get_latest_browser_frame(scan_id)
+    if not frame:
+        return {"available": False}
+    return {"available": True, **frame}
+
+
+@app.get("/api/browser/novnc/status")
+async def get_novnc_status() -> dict[str, Any]:
+    return get_novnc_capabilities()
+
+
+@app.post("/api/browser/novnc/install")
+async def install_novnc() -> dict[str, Any]:
+    return await install_novnc_runtime(dispatch_worker_cb=dispatch_install_novnc)
+
+
+@app.get("/api/browser/novnc/client/{subpath:path}")
+async def proxy_novnc_client(subpath: str = "vnc.html") -> Response:
+    import mimetypes
+
+    clean_sub = (subpath or "vnc.html").lstrip("/")
+    if ".." in Path(clean_sub).parts:
+        raise HTTPException(status_code=400, detail="Invalid noVNC asset path.")
+
+    host, port = resolve_novnc_upstream()
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            upstream = await client.get(f"http://{host}:{port}/{clean_sub}")
+            if upstream.status_code < 400:
+                ctype = upstream.headers.get("content-type") or mimetypes.guess_type(clean_sub)[0] or "application/octet-stream"
+                return Response(content=upstream.content, status_code=upstream.status_code, media_type=ctype)
+    except Exception:
+        pass
+
+    caps = get_novnc_capabilities()
+    web_dir = caps.get("web_dir")
+    if web_dir:
+        local_file = (Path(web_dir) / clean_sub).resolve()
+        root_dir = Path(web_dir).resolve()
+        if str(local_file).startswith(str(root_dir)) and local_file.is_file():
+            return FileResponse(local_file)
+
+    raise HTTPException(
+        status_code=503,
+        detail="Interactive noVNC session is not active yet. Start a scan in Interactive noVNC mode or install noVNC in Settings.",
+    )
+
+
+@app.websocket("/ws/browser/novnc")
+async def browser_novnc_websocket(websocket: WebSocket) -> None:
+    active_token = get_settings().AISEC_ADMIN_TOKEN.strip()
+    if active_token:
+        supplied = websocket.query_params.get("token", "").strip()
+        if not supplied or not hmac.compare_digest(supplied, active_token):
+            await websocket.close(code=1008)
+            return
+
+    import websockets
+
+    req_proto = websocket.headers.get("sec-websocket-protocol", "")
+    subproto = "binary" if "binary" in req_proto.lower() else None
+    await websocket.accept(subprotocol=subproto)
+
+    host, port = resolve_novnc_upstream()
+    upstream_uri = f"ws://{host}:{port}/websockify"
+    try:
+        async with websockets.connect(upstream_uri, subprotocols=["binary"], open_timeout=4.0) as vnc_ws:
+            async def client_to_vnc() -> None:
+                while True:
+                    msg = await websocket.receive()
+                    if msg.get("type") == "websocket.disconnect":
+                        break
+                    if msg.get("bytes") is not None:
+                        await vnc_ws.send(msg["bytes"])
+                    elif msg.get("text") is not None:
+                        await vnc_ws.send(msg["text"])
+
+            async def vnc_to_client() -> None:
+                async for payload in vnc_ws:
+                    if isinstance(payload, bytes):
+                        await websocket.send_bytes(payload)
+                    else:
+                        await websocket.send_text(payload)
+
+            await asyncio.gather(client_to_vnc(), vnc_to_client())
+    except Exception:
+        pass
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

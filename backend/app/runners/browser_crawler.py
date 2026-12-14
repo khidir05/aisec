@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
 import re
+import sys
 import time
 from collections import deque
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable
 from urllib.parse import urldefrag, urljoin, urlparse, urlunparse
 
+from app.core.browser_visual import ensure_novnc_running
 from app.core.config import get_settings
 from app.core.cpu_guard import CpuGovernor
 from app.core.gpu_accel import build_chromium_launch_profile
@@ -232,11 +237,30 @@ def _extract_token_from_json_obj(obj: Any) -> str | None:
 _CACHED_LAUNCH_KWARGS: tuple[str, str, dict[str, Any], str] | None = None
 
 
-async def _launch_playwright_browser(p: Any, gpu_mode: str = "auto") -> tuple[Any, str]:
-    """Launch Playwright Chromium with hardware GPU acceleration when available, falling back safely to CPU."""
+async def _launch_playwright_browser(
+    p: Any,
+    gpu_mode: str = "auto",
+    browser_view_mode: str = "off",
+) -> tuple[Any, str]:
+    """Launch Playwright Chromium with optional GUI (noVNC / Windows) and GPU hardware acceleration."""
     global _CACHED_LAUNCH_KWARGS
     profile = build_chromium_launch_profile(gpu_mode)
-    effective_mode = f"{gpu_mode}:{profile['backend']}"
+
+    want_headless = True
+    launch_env: dict[str, str] | None = None
+    view_note = "headless"
+    if browser_view_mode == "novnc":
+        if sys.platform.startswith("linux"):
+            vnc_res = ensure_novnc_running()
+            if vnc_res.get("ok"):
+                want_headless = False
+                launch_env = {**os.environ, "DISPLAY": str(vnc_res["display"])}
+                view_note = f"noVNC({vnc_res['display']})"
+        elif sys.platform == "win32":
+            want_headless = False
+            view_note = "desktop_gui"
+
+    effective_mode = f"{gpu_mode}:{profile['backend']}:{view_note}"
     if _CACHED_LAUNCH_KWARGS is not None and _CACHED_LAUNCH_KWARGS[0] == effective_mode:
         _, label, kwargs, _ = _CACHED_LAUNCH_KWARGS
         try:
@@ -252,21 +276,129 @@ async def _launch_playwright_browser(p: Any, gpu_mode: str = "auto") -> tuple[An
         arg_candidates.append((f"GPU:{profile['backend']} ({gpu_desc})", list(profile["args"])))
     arg_candidates.append(("CPU software rasterizer", list(profile["cpu_fallback_args"])))
 
+    def _with_env(kw: dict[str, Any]) -> dict[str, Any]:
+        out = dict(kw)
+        if launch_env is not None:
+            out["env"] = launch_env
+        return out
+
     last_err: Exception | None = None
     for accel_label, launch_args in arg_candidates:
         for engine_label, base_kw in [
-            ("bundled chromium", {"headless": True, "args": launch_args}),
-            ("system chrome", {"headless": True, "channel": "chrome", "args": launch_args}),
-            ("system msedge", {"headless": True, "channel": "msedge", "args": launch_args}),
+            ("bundled chromium", _with_env({"headless": want_headless, "args": launch_args})),
+            ("system chrome", _with_env({"headless": want_headless, "channel": "chrome", "args": launch_args})),
+            ("system msedge", _with_env({"headless": want_headless, "channel": "msedge", "args": launch_args})),
         ]:
             try:
                 browser = await p.chromium.launch(**base_kw)
-                full_label = f"{engine_label} | {accel_label}"
+                full_label = f"{engine_label} | {accel_label} | {view_note}"
                 _CACHED_LAUNCH_KWARGS = (effective_mode, full_label, base_kw, accel_label)
                 return browser, full_label
             except Exception as exc:
                 last_err = exc
-    raise RuntimeError(f"No headless Chromium/Chrome/Edge browser available: {last_err}")
+    raise RuntimeError(f"No Chromium/Chrome/Edge browser available: {last_err}")
+
+
+async def _attach_screencast_monitor(
+    context: Any,
+    page: Any,
+    frame_sink: Callable[[dict[str, Any]], Awaitable[None]] | None,
+    initial_url: str,
+) -> tuple[Callable[[str, str | None], Awaitable[None]], Callable[[], Awaitable[None]]]:
+    """Attach throttled CDP screencast (~2 FPS max) plus milestone screenshot helper."""
+    state = {"url": initial_url, "action": "Initializing Chromium viewport...", "last_ts": 0.0, "closed": False}
+
+    async def noop_milestone(_action: str, _url: str | None = None) -> None:
+        return
+
+    async def noop_stop() -> None:
+        return
+
+    if frame_sink is None:
+        return noop_milestone, noop_stop
+
+    cdp = None
+    emit_tasks: set[asyncio.Task[Any]] = set()
+
+    async def _emit_frame(action: str, url: str, image_b64: str) -> None:
+        if state["closed"] or not image_b64:
+            return
+        try:
+            await frame_sink(
+                {
+                    "type": "browser_frame",
+                    "mode": "screencast",
+                    "url": url,
+                    "action": action,
+                    "image_b64": image_b64,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+        except Exception:
+            pass
+
+    try:
+        cdp = await context.new_cdp_session(page)
+
+        def _on_frame(params: dict[str, Any]) -> None:
+            sid = params.get("sessionId")
+            now = time.monotonic()
+
+            async def _handle() -> None:
+                if cdp is not None and sid is not None and not state["closed"]:
+                    try:
+                        await cdp.send("Page.screencastFrameAck", {"sessionId": sid})
+                    except Exception:
+                        pass
+                if now - float(state["last_ts"]) >= 0.45 and params.get("data"):
+                    state["last_ts"] = now
+                    await _emit_frame(str(state["action"]), str(page.url or state["url"]), str(params["data"]))
+
+            t = asyncio.create_task(_handle())
+            emit_tasks.add(t)
+            t.add_done_callback(emit_tasks.discard)
+
+        cdp.on("Page.screencastFrame", _on_frame)
+        await cdp.send(
+            "Page.startScreencast",
+            {"format": "jpeg", "quality": 55, "maxWidth": 1024, "maxHeight": 640, "everyNthFrame": 2},
+        )
+    except Exception:
+        cdp = None
+
+    async def capture_milestone(action: str, target_url: str | None = None) -> None:
+        if state["closed"]:
+            return
+        state["action"] = action
+        if target_url:
+            state["url"] = target_url
+        now = time.monotonic()
+        if now - float(state["last_ts"]) < 0.55:
+            return
+        state["last_ts"] = now
+        try:
+            jpg = await page.screenshot(type="jpeg", quality=50, timeout=2000)
+            b64 = base64.b64encode(jpg).decode("ascii")
+            await _emit_frame(action, str(page.url or state["url"]), b64)
+        except Exception:
+            pass
+
+    async def stop_monitor() -> None:
+        state["closed"] = True
+        for t in list(emit_tasks):
+            if not t.done():
+                t.cancel()
+        if cdp is not None:
+            try:
+                await cdp.send("Page.stopScreencast")
+            except Exception:
+                pass
+            try:
+                await cdp.detach()
+            except Exception:
+                pass
+
+    return capture_milestone, stop_monitor
 
 
 class PlaywrightBrowserCrawler:
@@ -280,6 +412,8 @@ class PlaywrightBrowserCrawler:
         source_tool: str = "playwright",
         max_cpu_percent: int = 90,
         gpu_mode: str = "auto",
+        browser_view_mode: str = "off",
+        frame_sink: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.scope_guard = scope_guard
         self.redactor = redactor
@@ -287,6 +421,8 @@ class PlaywrightBrowserCrawler:
         self.source_tool = source_tool
         self.cpu_governor = CpuGovernor(max_cpu_percent=max_cpu_percent)
         self.gpu_mode = gpu_mode
+        self.browser_view_mode = (browser_view_mode or "off").strip().lower()
+        self.frame_sink = frame_sink
 
     async def _log(self, level: str, msg: str) -> None:
         if self.log_sink:
@@ -300,6 +436,8 @@ class PlaywrightBrowserCrawler:
         scope_guard: ScopeGuard,
         redactor: LogRedactor,
         gpu_mode: str | None = None,
+        browser_view_mode: str | None = None,
+        frame_sink: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Log in via real Chromium UI form fill + submit button click, returning cookies and tokens."""
         if not scope_guard.is_url_in_scope(login_url):
@@ -314,12 +452,20 @@ class PlaywrightBrowserCrawler:
             return {"ok": False, "error": f"Playwright not installed: {exc}"}
 
         captured_tokens: list[str] = []
+        eff_view = (browser_view_mode or get_settings().AISEC_BROWSER_VIEW_MODE or "off").strip().lower()
 
         try:
             async with async_playwright() as p:
-                browser, _label = await _launch_playwright_browser(p, gpu_mode=gpu_mode or get_settings().AISEC_GPU_MODE)
+                browser, _label = await _launch_playwright_browser(
+                    p,
+                    gpu_mode=gpu_mode or get_settings().AISEC_GPU_MODE,
+                    browser_view_mode=eff_view,
+                )
                 context = await browser.new_context(ignore_https_errors=True, viewport={"width": 1280, "height": 800})
                 page = await context.new_page()
+                cap_frame, stop_frame = await _attach_screencast_monitor(
+                    context, page, frame_sink if eff_view == "screencast" else None, login_url
+                )
 
                 async def on_resp(resp: Any) -> None:
                     try:
@@ -447,6 +593,7 @@ class PlaywrightBrowserCrawler:
                         if c.get("value") and len(c["value"]) >= 6:
                             redactor.register(c["value"])
 
+                await stop_frame()
                 await context.close()
                 await browser.close()
                 await asyncio.sleep(0.05)
@@ -514,7 +661,11 @@ class PlaywrightBrowserCrawler:
         context = None
         try:
             async with async_playwright() as p:
-                browser, launch_label = await _launch_playwright_browser(p, gpu_mode=self.gpu_mode)
+                browser, launch_label = await _launch_playwright_browser(
+                    p,
+                    gpu_mode=self.gpu_mode,
+                    browser_view_mode=self.browser_view_mode,
+                )
                 await self._log("INFO", f"Playwright browser crawler started ({launch_label}, max_pages={safe_max_pages}, cpu_cap={self.cpu_governor.max_cpu_percent}%).")
 
                 context = await browser.new_context(
@@ -531,9 +682,17 @@ class PlaywrightBrowserCrawler:
                         except Exception:
                             pass
 
+                blocked_resource_types = (
+                    {"media", "font", "manifest"}
+                    if self.browser_view_mode in {"screencast", "novnc"}
+                    else {"image", "media", "font", "manifest"}
+                )
+
                 async def route_handler(route: Any) -> None:
                     req = route.request
-                    if req.resource_type in {"image", "media", "font", "manifest"} or is_skippable_static_url(req.url):
+                    if req.resource_type in blocked_resource_types or (
+                        self.browser_view_mode not in {"screencast", "novnc"} and is_skippable_static_url(req.url)
+                    ):
                         await route.abort()
                         return
                     if auth_headers and self.scope_guard.is_url_in_scope(req.url):
@@ -546,6 +705,12 @@ class PlaywrightBrowserCrawler:
 
                 await context.route("**/*", route_handler)
                 page = await context.new_page()
+                capture_milestone, stop_screencast = await _attach_screencast_monitor(
+                    context,
+                    page,
+                    self.frame_sink if self.browser_view_mode == "screencast" else None,
+                    self.scope_guard.target_url,
+                )
 
                 def on_request(req: Any) -> None:
                     req_start_times[id(req)] = time.perf_counter()
@@ -729,6 +894,7 @@ class PlaywrightBrowserCrawler:
                             await page.wait_for_load_state("networkidle", timeout=400)
                         except Exception:
                             pass
+                        await capture_milestone(f"[PAGE] GOTO {current_url}", current_url)
                     except Exception as exc:
                         err_str = str(exc)
                         if "download is starting" in err_str.lower():
@@ -806,6 +972,7 @@ class PlaywrightBrowserCrawler:
 
                         if after_url != before_url:
                             label_txt = " ".join((next_item.get("label") or next_id).split())[:48]
+                            await capture_milestone(f'[CLICK] "{label_txt}" -> {after_url}', after_url)
                             await self._log("INFO", f'[CLICK] "{label_txt}" -> {after_url}')
                             enqueue_url(after_url, depth=depth + 1)
                             try:
@@ -817,6 +984,7 @@ class PlaywrightBrowserCrawler:
                             except Exception:
                                 break
 
+                await stop_screencast()
                 if pending_tasks:
                     await asyncio.gather(*list(pending_tasks), return_exceptions=True)
                 await context.close()

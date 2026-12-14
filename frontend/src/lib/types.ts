@@ -202,6 +202,34 @@ export interface AppSettingsData {
   redact_sensitive_data: boolean;
   max_cpu_percent?: number;
   gpu_mode?: "auto" | "gpu" | "cpu";
+  browser_view_mode?: "off" | "screencast" | "novnc";
+}
+
+export interface BrowserFrameEvent {
+  available?: boolean;
+  type?: string;
+  mode?: string;
+  url?: string;
+  action?: string;
+  image_b64?: string;
+  timestamp?: string;
+}
+
+export interface NovncCapabilitiesData {
+  installed: boolean;
+  running: boolean;
+  platform: string;
+  in_docker: boolean;
+  supports_native_desktop: boolean;
+  missing_packages: string[];
+  web_dir: string | null;
+  ws_port: number;
+  install_state: {
+    active: boolean;
+    status: string;
+    error: string | null;
+    finished_at: string | null;
+  };
 }
 
 export interface SystemResourcesData {

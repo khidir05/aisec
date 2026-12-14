@@ -120,12 +120,25 @@ class BufferedLogSink:
                 await db.commit()
 
 
+def _make_browser_frame_sink(scan_id: str, redactor: LogRedactor):
+    async def _frame_sink(frame: dict[str, Any]) -> None:
+        safe_frame = {
+            **frame,
+            "url": sanitize_pg_text(redactor.redact_text(str(frame.get("url") or ""))),
+            "action": sanitize_pg_text(redactor.redact_text(str(frame.get("action") or ""))),
+        }
+        await event_hub.publish_browser_frame(scan_id, safe_frame)
+
+    return _frame_sink
+
+
 async def run_phase_1(scan_id: str) -> None:
     factory = get_session_factory()
     redactor = LogRedactor()
     cfg_defaults = get_settings()
     max_cpu_pct = cfg_defaults.AISEC_MAX_CPU_PERCENT
     gpu_mode = cfg_defaults.AISEC_GPU_MODE
+    browser_view_mode = cfg_defaults.AISEC_BROWSER_VIEW_MODE
 
     async with factory() as db:
         app_cfg = await db.get(AppSettings, 1)
@@ -136,6 +149,8 @@ async def run_phase_1(scan_id: str) -> None:
                 max_cpu_pct = int(app_cfg.max_cpu_percent)
             if app_cfg.gpu_mode:
                 gpu_mode = app_cfg.gpu_mode
+            if getattr(app_cfg, "browser_view_mode", None):
+                browser_view_mode = str(app_cfg.browser_view_mode)
 
         job = await db.get(ScanJob, scan_id)
         if not job:
@@ -162,8 +177,16 @@ async def run_phase_1(scan_id: str) -> None:
         raw_findings: list[dict[str, Any]] = []
         errors: list[str] = []
 
+        frame_sink = _make_browser_frame_sink(scan_id, redactor)
         if scan_cfg.get("enable_zap", True):
-            zap = ZapRunner(redactor=redactor, log_sink=log_sink, max_cpu_percent=max_cpu_pct, gpu_mode=gpu_mode)
+            zap = ZapRunner(
+                redactor=redactor,
+                log_sink=log_sink,
+                max_cpu_percent=max_cpu_pct,
+                gpu_mode=gpu_mode,
+                browser_view_mode=browser_view_mode,
+                frame_sink=frame_sink,
+            )
             zap_res = await zap.run_discovery(
                 scope_guard=scope_guard,
                 enable_ajax_spider=scan_cfg.get("enable_ajax_spider", True),
@@ -311,6 +334,7 @@ async def run_phase_2(scan_id: str) -> None:
     cfg_defaults = get_settings()
     max_cpu_pct = cfg_defaults.AISEC_MAX_CPU_PERCENT
     gpu_mode = cfg_defaults.AISEC_GPU_MODE
+    browser_view_mode = cfg_defaults.AISEC_BROWSER_VIEW_MODE
 
     async with factory() as db:
         app_cfg = await db.get(AppSettings, 1)
@@ -321,6 +345,8 @@ async def run_phase_2(scan_id: str) -> None:
                 max_cpu_pct = int(app_cfg.max_cpu_percent)
             if app_cfg.gpu_mode:
                 gpu_mode = app_cfg.gpu_mode
+            if getattr(app_cfg, "browser_view_mode", None):
+                browser_view_mode = str(app_cfg.browser_view_mode)
 
         job = await db.get(ScanJob, scan_id)
         if not job or job.state == ScanState.CANCELLED.value:
@@ -404,6 +430,8 @@ async def run_phase_2(scan_id: str) -> None:
                     scope_guard=scope_guard,
                     redactor=redactor,
                     gpu_mode=gpu_mode,
+                    browser_view_mode=browser_view_mode,
+                    frame_sink=_make_browser_frame_sink(scan_id, redactor),
                 )
                 if bl_res.get("ok"):
                     creds = dict(creds)
@@ -448,8 +476,16 @@ async def run_phase_2(scan_id: str) -> None:
         all_errors: list[str] = list(phase1_ctx.get("errors") or [])
         all_metrics: list[dict[str, Any]] = []
 
+        frame_sink = _make_browser_frame_sink(scan_id, redactor)
         if scan_cfg.get("enable_zap", True):
-            zap = ZapRunner(redactor=redactor, log_sink=log_sink, max_cpu_percent=max_cpu_pct, gpu_mode=gpu_mode)
+            zap = ZapRunner(
+                redactor=redactor,
+                log_sink=log_sink,
+                max_cpu_percent=max_cpu_pct,
+                gpu_mode=gpu_mode,
+                browser_view_mode=browser_view_mode,
+                frame_sink=frame_sink,
+            )
             known_urls = [str(ep.get("url")) for ep in all_endpoints if ep.get("url")]
             if browser_landed_url and scope_guard.is_url_in_scope(browser_landed_url):
                 known_urls.insert(0, browser_landed_url)

@@ -1,8 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type {
+  BrowserFrameEvent,
   FindingItem,
   NetworkEventItem,
   ScanLogItem,
@@ -10,7 +12,7 @@ import type {
   UnifiedReport,
 } from "@/lib/types";
 
-type ViewerTab = "issues" | "network" | "performance" | "console";
+type ViewerTab = "issues" | "network" | "performance" | "console" | "browser";
 
 const SEVERITY_BADGE: Record<Severity, string> = {
   CRITICAL: "bg-red-100 text-red-800 border-red-300 dark:bg-red-950/60 dark:text-red-200 dark:border-red-800",
@@ -64,9 +66,19 @@ interface DevToolsViewerProps {
   isRunning?: boolean;
   report: UnifiedReport | null;
   logs: ScanLogItem[];
+  latestFrame?: BrowserFrameEvent | null;
+  browserViewMode?: "off" | "screencast" | "novnc";
 }
 
-export function DevToolsViewer({ scanId, scanState, isRunning = false, report, logs }: DevToolsViewerProps) {
+export function DevToolsViewer({
+  scanId,
+  scanState,
+  isRunning = false,
+  report,
+  logs,
+  latestFrame = null,
+  browserViewMode = "off",
+}: DevToolsViewerProps) {
   const userPickedTabRef = useRef(false);
   const consoleBoxRef = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<ViewerTab>(isRunning ? "console" : "issues");
@@ -79,6 +91,10 @@ export function DevToolsViewer({ scanId, scanState, isRunning = false, report, l
   const [logQuery, setLogQuery] = useState("");
   const [logFilter, setLogFilter] = useState<string>("ALL");
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
+  const [pausePreview, setPausePreview] = useState<boolean>(false);
+  const [frozenFrame, setFrozenFrame] = useState<BrowserFrameEvent | null>(null);
+
+  const displayedFrame = pausePreview ? frozenFrame || latestFrame : latestFrame;
 
   useEffect(() => {
     if (!userPickedTabRef.current && isRunning) {
@@ -228,6 +244,7 @@ export function DevToolsViewer({ scanId, scanState, isRunning = false, report, l
             { id: "network", label: `Site Map & Network (${report?.endpoints.length ?? 0})` },
             { id: "performance", label: `Load & Performance (${report?.performance_metrics.length ?? 0})` },
             { id: "console", label: `Live Console (${logs.length})`, live: isRunning },
+            { id: "browser", label: "Live Browser", live: isRunning && browserViewMode !== "off" },
           ].map((item) => (
             <button
               key={item.id}
@@ -962,6 +979,97 @@ export function DevToolsViewer({ scanId, scanState, isRunning = false, report, l
               })
             )}
           </div>
+        </div>
+      )}
+
+      {/* Tab 5: Live Visual Browser (Option 1: CDP Screencast, Option 2: Interactive noVNC) */}
+      {tab === "browser" && (
+        <div className="p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-slate-800 dark:text-slate-200">Chromium Visual Mode:</span>
+              <span className="rounded bg-slate-200 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                {browserViewMode === "novnc"
+                  ? "Interactive noVNC"
+                  : browserViewMode === "screencast"
+                  ? "Live Visual Stream (CDP)"
+                  : "Off (Headless)"}
+              </span>
+              {displayedFrame?.action && (
+                <span className="rounded bg-red-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-red-800 dark:bg-red-950/60 dark:text-red-200">
+                  {displayedFrame.action}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {browserViewMode === "screencast" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!pausePreview) {
+                      setFrozenFrame(latestFrame);
+                    }
+                    setPausePreview((p) => !p);
+                  }}
+                  className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  {pausePreview ? "Resume Stream" : "Pause Stream"}
+                </button>
+              )}
+              <Link
+                href="/settings"
+                className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Change Mode in Settings
+              </Link>
+            </div>
+          </div>
+
+          {browserViewMode === "novnc" && isRunning ? (
+            <div className="overflow-hidden rounded-lg border border-slate-300 dark:border-slate-800 bg-black">
+              <iframe
+                title="Interactive Chromium (noVNC)"
+                src={`/api/browser/novnc/client/vnc.html?${api.novncWsParams()}`}
+                className="h-[540px] w-full border-0"
+              />
+            </div>
+          ) : displayedFrame?.image_b64 ? (
+            <div className="overflow-hidden rounded-lg border border-slate-300 dark:border-slate-800 bg-slate-950">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-3 py-1.5 font-mono text-[11px] text-slate-300">
+                <span className="truncate">URL: {displayedFrame.url || "-"}</span>
+                {displayedFrame.timestamp && (
+                  <span className="shrink-0 text-slate-500">{formatLogTime(displayedFrame.timestamp)}</span>
+                )}
+              </div>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={`data:image/jpeg;base64,${displayedFrame.image_b64}`}
+                alt="Live Chromium viewport frame"
+                className="mx-auto max-h-[540px] w-auto object-contain"
+              />
+            </div>
+          ) : (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 p-6 text-center text-xs text-slate-600 dark:text-slate-400 space-y-2">
+              <p>
+                {browserViewMode === "off"
+                  ? "Visual Chromium monitoring is currently Off (headless only)."
+                  : isRunning
+                  ? "Waiting for Playwright browser stage to emit the first Chromium viewport..."
+                  : "No Chromium visual frame captured for this scan."}
+              </p>
+              <p>
+                You can enable{" "}
+                <span className="font-semibold text-slate-800 dark:text-slate-200">Option 1: Live Visual Stream (CDP)</span>{" "}
+                or{" "}
+                <span className="font-semibold text-slate-800 dark:text-slate-200">Option 2: Interactive noVNC</span>{" "}
+                in{" "}
+                <Link href="/settings" className="font-semibold text-accent underline underline-offset-2">
+                  AI &amp; Settings
+                </Link>
+                .
+              </p>
+            </div>
+          )}
         </div>
       )}
     </section>

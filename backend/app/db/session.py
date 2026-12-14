@@ -59,6 +59,10 @@ async def init_db() -> None:
                     sync_conn.execute(
                         text("ALTER TABLE app_settings ADD COLUMN gpu_mode VARCHAR(16) NOT NULL DEFAULT 'auto'")
                     )
+                if "browser_view_mode" not in cols:
+                    sync_conn.execute(
+                        text("ALTER TABLE app_settings ADD COLUMN browser_view_mode VARCHAR(20) NOT NULL DEFAULT 'off'")
+                    )
 
         await conn.run_sync(_ensure_columns)
 

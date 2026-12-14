@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     AISEC_ALLOW_PRIVATE_TARGETS: bool = True
     AISEC_MAX_CPU_PERCENT: int = 90
     AISEC_GPU_MODE: str = "auto"  # "auto" | "gpu" | "cpu"
+    AISEC_BROWSER_VIEW_MODE: str = "off"  # "off" | "screencast" | "novnc"
     AISEC_ENABLE_WEB_TERMINAL: bool = True
     AISEC_MAX_K6_VUS: int = 2000
     AISEC_MAX_K6_DURATION_SECONDS: int = 600

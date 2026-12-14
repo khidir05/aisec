@@ -8,6 +8,7 @@ import { ReportExporter } from "@/components/ReportExporter";
 import { ScanStepper } from "@/components/ScanStepper";
 import { api } from "@/lib/api";
 import type {
+  BrowserFrameEvent,
   ReportDocumentItem,
   ScanJobItem,
   ScanLogItem,
@@ -24,6 +25,8 @@ export default function ScanDetailPage() {
   const scanState = scan?.state;
   const [report, setReport] = useState<UnifiedReport | null>(null);
   const [logs, setLogs] = useState<ScanLogItem[]>([]);
+  const [latestFrame, setLatestFrame] = useState<BrowserFrameEvent | null>(null);
+  const [browserViewMode, setBrowserViewMode] = useState<"off" | "screencast" | "novnc">("off");
   const [modalOpen, setModalOpen] = useState(false);
   const modalDismissedRef = useRef(false);
   const [loading, setLoading] = useState(true);
@@ -55,7 +58,19 @@ export default function ScanDetailPage() {
 
   useEffect(() => {
     fetchAll();
-  }, [fetchAll]);
+    api
+      .getSettings()
+      .then((s) => setBrowserViewMode(s.browser_view_mode || "off"))
+      .catch(() => {});
+    api
+      .getScanBrowserFrame(scanId)
+      .then((f) => {
+        if (f?.available && f.image_b64) {
+          setLatestFrame(f);
+        }
+      })
+      .catch(() => {});
+  }, [fetchAll, scanId]);
 
   // WebSocket live stream + safe polling fallback while scan is active
   useEffect(() => {
@@ -86,6 +101,8 @@ export default function ScanDetailPage() {
               }
               return [...prev, incoming];
             });
+          } else if (msg.type === "browser_frame") {
+            setLatestFrame(msg as BrowserFrameEvent);
           } else if (msg.type === "state_change") {
             fetchAll();
           }
@@ -235,6 +252,8 @@ export default function ScanDetailPage() {
         isRunning={isRunning}
         report={report}
         logs={logs}
+        latestFrame={latestFrame}
+        browserViewMode={browserViewMode}
       />
 
       {scan.has_report && (
