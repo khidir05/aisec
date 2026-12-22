@@ -64,6 +64,15 @@ export function getAdminToken(): string {
   return localStorage.getItem("aisec_admin_token") || "";
 }
 
+export const UNAUTHORIZED_EVENT = "aisec:unauthorized";
+
+// Download links and the noVNC iframe cannot send headers, so the backend accepts this cookie for those reads.
+export function syncAdminTokenCookie(): void {
+  const token = getAdminToken();
+  const secure = window.location.protocol === "https:" ? "; Secure" : "";
+  document.cookie = `aisec_admin_token=${encodeURIComponent(token)}; Path=/api; SameSite=Strict${secure}${token ? "" : "; Max-Age=0"}`;
+}
+
 export function setAdminToken(token: string): void {
   if (typeof window === "undefined") return;
   if (token.trim()) {
@@ -71,6 +80,7 @@ export function setAdminToken(token: string): void {
   } else {
     localStorage.removeItem("aisec_admin_token");
   }
+  syncAdminTokenCookie();
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
@@ -85,6 +95,9 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     cache: "no-store",
   });
   if (!res.ok) {
+    if (res.status === 401 && typeof window !== "undefined") {
+      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    }
     let message = `HTTP ${res.status}`;
     try {
       const body = await res.json();
@@ -217,6 +230,7 @@ export const api = {
     }),
   getLocalAiPullStatus: () =>
     apiFetch<{ pull_state: LocalAiPullState; install_state: LocalAiInstallState }>("/api/ai/local/pull/status"),
+  // Callers must have asked the operator first: consent=true lets the server install software.
   installLocalAiRuntime: (baseUrl?: string) =>
     apiFetch<{
       ok: boolean;
@@ -226,7 +240,7 @@ export const api = {
       setup_commands?: Record<string, string>;
       install_state?: LocalAiInstallState;
       ollama?: LocalAiStatusData["ollama"];
-    }>(`/api/ai/local/install${baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : ""}`, { method: "POST" }),
+    }>(`/api/ai/local/install?consent=true${baseUrl ? `&base_url=${encodeURIComponent(baseUrl)}` : ""}`, { method: "POST" }),
   getTerminalStatus: () => apiFetch<LocalAiTerminalStatus>("/api/ai/local/terminal/status"),
   execTerminalCommand: (command: string) =>
     apiFetch<LocalAiTerminalStatus>("/api/ai/local/terminal/exec", {

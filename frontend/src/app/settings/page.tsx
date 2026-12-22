@@ -468,12 +468,12 @@ export default function SettingsPage() {
         })()}
 
         <label className="block text-xs font-medium">
-          Optional Backend Admin Token (only if AISEC_ADMIN_TOKEN is set on server)
+          Backend Admin Token (AISEC_ADMIN_TOKEN, stored in this browser)
           <input
             type="password"
             value={adminToken}
             onChange={(e) => setAdminTokenInput(e.target.value)}
-            placeholder="Leave empty for local single-user mode"
+            placeholder="Leave empty only if AISEC_ALLOW_UNAUTHENTICATED=true"
             className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
           />
         </label>

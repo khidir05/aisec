@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import os
 import time
 from contextlib import asynccontextmanager
@@ -19,6 +18,14 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.provider import AIProvider
+from app.core.admin_auth import (
+    auth_required,
+    active_admin_token,
+    ensure_admin_token,
+    require_admin_token,
+    supplied_token,
+    token_matches,
+)
 from app.core.ai_local import (
     clear_terminal_output,
     exec_terminal_command,
@@ -34,7 +41,7 @@ from app.core.config import get_settings
 from app.core.cpu_guard import CpuGovernor, sample_system_cpu_percent
 from app.core.events import event_hub
 from app.core.gpu_accel import detect_gpu_hardware
-from app.core.scope_guard import ScopeGuard, ScopeViolationError, is_private_or_loopback, normalize_target_url
+from app.core.scope_guard import ScopeGuard, ScopeViolationError, normalize_target_url, target_violation
 from app.core.security import LogRedactor, SecretVault
 from app.core.state_machine import ScanState, assert_transition
 from app.db.session import dispose_db, get_db, init_db
@@ -61,34 +68,30 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await init_db()
+    await ensure_admin_token()
     yield
     await dispose_db()
 
 
 app = FastAPI(title="aisec API", version="0.1.0", lifespan=lifespan)
 
+@app.middleware("http")
+async def admin_token_middleware(request: Request, call_next):
+    """Require the admin token on /api/* unless the operator explicitly opted out."""
+    # scope["path"] is what the router matches; request.url.path is rebuilt from the client's Host header.
+    if request.scope["path"].startswith("/api/") and request.method != "OPTIONS" and auth_required():
+        if not token_matches(supplied_token(request)):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized: invalid or missing AISEC_ADMIN_TOKEN"})
+    return await call_next(request)
+
+
+# Added after the auth middleware so it wraps it and 401 responses stay readable by allowed origins.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
-    allow_origin_regex=r"^https?://[^/]+(:17400|:3000)?$",
-    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.middleware("http")
-async def optional_admin_token_middleware(request: Request, call_next):
-    """When AISEC_ADMIN_TOKEN is configured, require it on all /api/* requests."""
-    active_token = get_settings().AISEC_ADMIN_TOKEN.strip()
-    if active_token and request.url.path.startswith("/api/") and request.method != "OPTIONS":
-        header_tok = request.headers.get("X-AISec-Token", "").strip()
-        auth_hdr = request.headers.get("Authorization", "").strip()
-        bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-        supplied = header_tok or bearer_tok
-        if not supplied or not hmac.compare_digest(supplied, active_token):
-            return JSONResponse(status_code=401, content={"detail": "Unauthorized: invalid or missing AISEC_ADMIN_TOKEN"})
-    return await call_next(request)
 
 
 def _serialize_scan(job: ScanJob) -> dict[str, Any]:
@@ -528,10 +531,9 @@ async def repeater_replay(req: ReplayRequestPayload, db: AsyncSession = Depends(
     except ScopeViolationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    current_settings = get_settings()
-    parsed_host = urlparse(clean_url).hostname or ""
-    if not current_settings.AISEC_ALLOW_PRIVATE_TARGETS and is_private_or_loopback(parsed_host):
-        raise HTTPException(status_code=403, detail="Private/loopback targets are disabled by server policy.")
+    violation = target_violation(urlparse(clean_url).hostname or "")
+    if violation:
+        raise HTTPException(status_code=403, detail=violation)
 
     if req.scan_id:
         job = await db.get(ScanJob, req.scan_id)
@@ -697,8 +699,17 @@ async def get_local_ai_pull_status() -> dict[str, Any]:
     return get_pull_status()
 
 
-@app.post("/api/ai/local/install")
-async def install_local_ai_runtime(base_url: str | None = None, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@app.post("/api/ai/local/install", dependencies=[Depends(require_admin_token)])
+async def install_local_ai_runtime(
+    base_url: str | None = None,
+    consent: bool = False,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not consent:
+        raise HTTPException(
+            status_code=400,
+            detail="Installing a local AI runtime changes this host. Repeat the request with consent=true to proceed.",
+        )
     effective_url = (base_url or "").strip()
     if not effective_url:
         row = await db.get(AppSettings, 1)
@@ -706,16 +717,19 @@ async def install_local_ai_runtime(base_url: str | None = None, db: AsyncSession
     return await install_or_start_ollama(effective_url)
 
 
+def _terminal_enabled() -> bool:
+    return get_settings().AISEC_ENABLE_WEB_TERMINAL and bool(active_admin_token())
+
+
 @app.get("/api/ai/local/terminal/status")
 async def local_ai_terminal_status() -> dict[str, Any]:
-    return get_terminal_status(enabled=get_settings().AISEC_ENABLE_WEB_TERMINAL)
+    return get_terminal_status(enabled=_terminal_enabled())
 
 
-@app.post("/api/ai/local/terminal/exec")
+@app.post("/api/ai/local/terminal/exec", dependencies=[Depends(require_admin_token)])
 async def local_ai_terminal_exec(req: TerminalExecRequest) -> dict[str, Any]:
-    enabled = get_settings().AISEC_ENABLE_WEB_TERMINAL
     try:
-        return await exec_terminal_command(req.command, enabled=enabled)
+        return await exec_terminal_command(req.command, enabled=_terminal_enabled())
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -724,14 +738,14 @@ async def local_ai_terminal_exec(req: TerminalExecRequest) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@app.post("/api/ai/local/terminal/stop")
+@app.post("/api/ai/local/terminal/stop", dependencies=[Depends(require_admin_token)])
 async def local_ai_terminal_stop() -> dict[str, Any]:
-    return await stop_terminal_command(enabled=get_settings().AISEC_ENABLE_WEB_TERMINAL)
+    return await stop_terminal_command(enabled=_terminal_enabled())
 
 
-@app.post("/api/ai/local/terminal/clear")
+@app.post("/api/ai/local/terminal/clear", dependencies=[Depends(require_admin_token)])
 async def local_ai_terminal_clear() -> dict[str, Any]:
-    return clear_terminal_output(enabled=get_settings().AISEC_ENABLE_WEB_TERMINAL)
+    return clear_terminal_output(enabled=_terminal_enabled())
 
 
 # ---------------------------------------------------------------------------
@@ -789,12 +803,9 @@ async def proxy_novnc_client(subpath: str = "vnc.html") -> Response:
 
 @app.websocket("/ws/browser/novnc")
 async def browser_novnc_websocket(websocket: WebSocket) -> None:
-    active_token = get_settings().AISEC_ADMIN_TOKEN.strip()
-    if active_token:
-        supplied = websocket.query_params.get("token", "").strip()
-        if not supplied or not hmac.compare_digest(supplied, active_token):
-            await websocket.close(code=1008)
-            return
+    if auth_required() and not token_matches(websocket.query_params.get("token", "").strip()):
+        await websocket.close(code=1008)
+        return
 
     import websockets
 
@@ -838,12 +849,9 @@ async def browser_novnc_websocket(websocket: WebSocket) -> None:
 # ---------------------------------------------------------------------------
 @app.websocket("/ws/scans/{scan_id}")
 async def scan_websocket(websocket: WebSocket, scan_id: str) -> None:
-    active_token = get_settings().AISEC_ADMIN_TOKEN.strip()
-    if active_token:
-        supplied = websocket.query_params.get("token", "").strip()
-        if not supplied or not hmac.compare_digest(supplied, active_token):
-            await websocket.close(code=1008)
-            return
+    if auth_required() and not token_matches(websocket.query_params.get("token", "").strip()):
+        await websocket.close(code=1008)
+        return
     await event_hub.connect(scan_id, websocket)
     stop_event = asyncio.Event()
     forward_task = asyncio.create_task(event_hub.forward_redis_events(scan_id, stop_event))

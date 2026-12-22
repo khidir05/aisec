@@ -169,3 +169,12 @@ class AppSettings(Base):
         ],
     )
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class AdminToken(Base):
+    """Admin token generated for installs that did not configure AISEC_ADMIN_TOKEN."""
+
+    __tablename__ = "admin_token"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    token_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
