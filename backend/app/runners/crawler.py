@@ -731,6 +731,7 @@ class DeepCrawler:
 
             async def fetch_page(url: str, depth: int, speculative: bool) -> None:
                 try:
+                    await self.scope_guard.throttle()
                     t0 = time.perf_counter()
                     resp = await client.get(url)
                     latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -823,6 +824,7 @@ class DeepCrawler:
 
             async def fetch_script(script_url: str) -> None:
                 try:
+                    await self.scope_guard.throttle()
                     resp = await client.get(script_url)
                     if resp.status_code >= 400:
                         return
@@ -898,6 +900,7 @@ class DeepCrawler:
 
         async def check_reflection(orig_url: str, param_name: str, test_url: str) -> None:
             try:
+                await self.scope_guard.throttle()
                 resp = await client.get(test_url)
                 ct = resp.headers.get("content-type", "").lower()
                 if "html" in ct and probe_payload in resp.text:

@@ -18,7 +18,7 @@ from app.core.browser_visual import ensure_novnc_running
 from app.core.config import get_settings
 from app.core.cpu_guard import CpuGovernor
 from app.core.gpu_accel import build_chromium_launch_profile
-from app.core.scope_guard import ScopeGuard
+from app.core.scope_guard import ScopeGuard, is_blocked_address
 from app.core.security import LogRedactor
 from app.runners.base_runner import LogSink, RunnerResult
 from app.runners.crawler import (
@@ -671,6 +671,7 @@ class PlaywrightBrowserCrawler:
                 context = await browser.new_context(
                     ignore_https_errors=True,
                     viewport={"width": 1280, "height": 800},
+                    service_workers="block",  # service worker requests would bypass the rate-limited route
                 )
 
                 cookie_hdr = (auth_headers or {}).get("Cookie") or (auth_headers or {}).get("cookie")
@@ -695,7 +696,14 @@ class PlaywrightBrowserCrawler:
                     ):
                         await route.abort()
                         return
-                    if auth_headers and self.scope_guard.is_url_in_scope(req.url):
+                    if is_blocked_address(urlparse(req.url).hostname or ""):
+                        await route.abort()
+                        return
+                    in_scope = self.scope_guard.is_url_in_scope(req.url)
+                    if in_scope:
+                        await self.scope_guard.throttle()
+                        req_start_times[id(req)] = time.perf_counter()
+                    if auth_headers and in_scope:
                         merged = dict(req.headers)
                         for hk, hv in auth_headers.items():
                             merged[hk] = hv
@@ -880,6 +888,9 @@ class PlaywrightBrowserCrawler:
                                 )
                                 await self._log("INFO", f"[FORM] {method} {action_u} (fields={len(inputs)})")
 
+                limiter = self.scope_guard.rate_limiter
+                nav_timeout_ms = max(12000, 60000 // limiter.rps) if limiter else 12000
+
                 while queue and len(visited) < safe_max_pages:
                     await self.cpu_governor.pace()
                     current_url, depth = queue.popleft()
@@ -889,7 +900,7 @@ class PlaywrightBrowserCrawler:
 
                     await self._log("INFO", f"[PAGE] depth={depth} GOTO {current_url}")
                     try:
-                        await page.goto(current_url, wait_until="domcontentloaded", timeout=12000)
+                        await page.goto(current_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
                         try:
                             await page.wait_for_load_state("networkidle", timeout=400)
                         except Exception:
@@ -976,7 +987,7 @@ class PlaywrightBrowserCrawler:
                             await self._log("INFO", f'[CLICK] "{label_txt}" -> {after_url}')
                             enqueue_url(after_url, depth=depth + 1)
                             try:
-                                await page.goto(current_url, wait_until="domcontentloaded", timeout=8000)
+                                await page.goto(current_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
                                 try:
                                     await page.wait_for_load_state("networkidle", timeout=350)
                                 except Exception:
