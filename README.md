@@ -63,6 +63,8 @@ curl -fsSL https://raw.githubusercontent.com/khidir05/aisec/main/install.sh | ba
 
 Or deploy manually using [docker-compose.dist.yml](docker-compose.dist.yml):
 
+Create a `.env` next to it first (start from [.env.example](.env.example)) with a random `AISEC_ENCRYPTION_KEY` and `AISEC_RUNNER_TOKEN`; the proxy refuses to start with the placeholder token.
+
 ```bash
 docker compose -f docker-compose.dist.yml up -d
 ```
@@ -79,12 +81,26 @@ Or build from a local repository clone:
 cp .env.example .env
 python -c "import os, base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
 # Paste the generated key into AISEC_ENCRYPTION_KEY in .env
+python -c "import secrets; print(secrets.token_urlsafe(24))"   # AISEC_RUNNER_TOKEN
+python -c "import secrets; print(secrets.token_urlsafe(32))"   # AISEC_ADMIN_TOKEN
 docker compose up --build -d
 ```
 
 ### Option 3: Include Optional Local Test Target
 
 An optional local vulnerable target service can be started on port `17430` for safe smoke testing inside your own environment. See [docker-compose.yml](docker-compose.yml) and [docs/01-architecture-and-flow.md](docs/01-architecture-and-flow.md) for service configuration details.
+
+---
+
+## Access Control and Safety Defaults
+
+- **Admin token.** The dashboard and API require `AISEC_ADMIN_TOKEN`. The installers generate one and print it once; the dashboard asks for it on first visit. If it is left empty, the backend generates one, logs it once, and `docker compose exec backend python -m app.core.admin_auth` shows it again.
+- **Running open.** `AISEC_ALLOW_UNAUTHENTICATED=true` turns authentication off. Anyone who can reach ports `17400`/`17410` can then control the scanner, so use it only on an isolated machine. The web terminal and local-AI installer stay disabled in this mode.
+- **Other hosts.** The browser UI works from any host through the frontend's own `/api` proxy. Scripts or pages calling port `17410` cross-origin must be listed in `CORS_ORIGINS`.
+- **Web terminal.** Off by default. `AISEC_ENABLE_WEB_TERMINAL=true` enables an allowlisted set of local-AI commands (`ollama`, `pip install` for vLLM / llama-cpp-python); there is no shell.
+- **Rate limit.** Each scan sends at most `rate_limit_rps` requests per second to the target (default 10, capped by `AISEC_MAX_RATE_LIMIT_RPS`). Raise it in the scan wizard when load testing for a breaking point. The limit is per scan, not global, and does not cover the manual Repeater.
+- **Proxy.** Port `17488` is published on `127.0.0.1` only, and forwards nothing until a scan (or `AISEC_PROXY_ALLOWED_SCOPES`) puts the host in scope.
+- **Cloud metadata.** Link-local and cloud metadata addresses are always refused as targets.
 
 ---
 
@@ -105,7 +121,7 @@ Internal-only Docker network services (`postgres:5432`, `redis:6379`, `zap:17480
 
 ## Publishing Pre-Built Images (For Maintainers)
 
-Push to `main` or tag a release (`v*`) on GitHub to trigger `.github/workflows/publish-images.yml`, which builds and publishes `aisec-backend`, `aisec-frontend`, `aisec-runners`, and `aisec-proxy` to `ghcr.io/khidir05/...`.
+CI runs the backend tests, lint and `cargo test` on every push and pull request, and images are published only when they pass. Pushes to `main` publish `ghcr.io/khidir05/aisec-{backend,frontend,runners,proxy}:main`; tagging a release (`v*`) publishes that version and moves `:latest`, which the installers pull by default.
 
 ---
 
