@@ -75,9 +75,11 @@ services:
       dockerfile: Dockerfile
     container_name: aisec-proxy
     environment:
+      # The proxy refuses to start with the placeholder value: set a random one in .env.
       AISEC_RUNNER_TOKEN: ${AISEC_RUNNER_TOKEN:-aisec_internal_runner_token_change_me}
+      AISEC_PROXY_ALLOWED_SCOPES: ${AISEC_PROXY_ALLOWED_SCOPES:-}
     ports:
-      - "${AISEC_PROXY_PORT:-17488}:17488"
+      - "127.0.0.1:${AISEC_PROXY_PORT:-17488}:17488"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -184,7 +186,7 @@ services:
     container_name: aisec-ollama
     profiles: ["local-ai"]
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama_data:/root/.ollama
     networks:

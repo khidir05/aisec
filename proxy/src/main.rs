@@ -35,6 +35,7 @@ use url::Url;
 
 const REDACTED: &str = "***REDACTED***";
 const MAX_CAPTURE_ENTRIES: usize = 500;
+const DEFAULT_RUNNER_TOKEN: &str = "aisec_internal_runner_token_change_me";
 
 #[derive(Debug, Clone, Serialize)]
 struct CapturedEvent {
@@ -65,36 +66,55 @@ struct ScopeUpdateReq {
     allowed_scopes: Vec<String>,
 }
 
-fn is_in_scope(candidate: &str, scopes: &[String]) -> bool {
-    if scopes.is_empty() {
-        return true;
-    }
-    let Ok(parsed) = Url::parse(candidate) else {
+fn scope_matches(scope: &str, url: &Url, tunnel: bool) -> bool {
+    let Some(host) = url.host_str() else {
         return false;
     };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host_lower = host.to_lowercase();
-    let netloc = match parsed.port() {
-        Some(p) => format!("{host_lower}:{p}"),
-        None => host_lower.clone(),
-    };
-    let full = candidate.to_lowercase();
-    for s in scopes {
-        let sc = s.trim().to_lowercase();
-        if sc.is_empty() {
-            continue;
+    let port = url.port_or_known_default();
+    if scope.starts_with("http://") || scope.starts_with("https://") {
+        let Ok(base) = Url::parse(scope) else {
+            return false;
+        };
+        if base.host_str() != Some(host) || base.port_or_known_default() != port {
+            return false;
         }
-        if sc.starts_with("http://") || sc.starts_with("https://") {
-            if full.starts_with(sc.trim_end_matches('/')) {
-                return true;
-            }
-        } else if netloc == sc || host_lower == sc {
+        // A CONNECT tunnel is opaque: only host and port can be checked.
+        if tunnel {
             return true;
         }
+        let prefix = base.path().trim_end_matches('/');
+        return url.scheme() == base.scheme()
+            && url
+                .path()
+                .to_lowercase()
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
     }
-    false
+    if let Some(domain) = scope.strip_prefix("*.") {
+        return host == domain || host.ends_with(&format!(".{domain}"));
+    }
+    scope == host || port.is_some_and(|p| scope == format!("{host}:{p}"))
+}
+
+/// Nothing is in scope until a scan (or AISEC_PROXY_ALLOWED_SCOPES) names it.
+fn is_in_scope(candidate: &str, scopes: &[String], tunnel: bool) -> bool {
+    let Ok(url) = Url::parse(candidate) else {
+        return false;
+    };
+    scopes.iter().any(|s| {
+        let scope = s.trim().to_lowercase();
+        !scope.is_empty() && scope_matches(&scope, &url, tunnel)
+    })
+}
+
+fn check_runner_token(token: &str) -> Result<(), &'static str> {
+    if token.trim().is_empty() {
+        return Err("AISEC_RUNNER_TOKEN is empty. Set it to a random secret in .env (the installer does this).");
+    }
+    if token == DEFAULT_RUNNER_TOKEN || token.starts_with("CHANGE_ME") {
+        return Err("AISEC_RUNNER_TOKEN is still the published placeholder. Set it to a random secret in .env.");
+    }
+    Ok(())
 }
 
 fn is_sensitive_header(name: &str) -> bool {
@@ -106,7 +126,7 @@ fn is_sensitive_header(name: &str) -> bool {
 
 fn verify_token(headers: &HeaderMap, expected: &str) -> Result<(), AxumStatus> {
     if expected.is_empty() {
-        return Ok(());
+        return Err(AxumStatus::UNAUTHORIZED);
     }
     let supplied = headers
         .get("x-runner-token")
@@ -124,7 +144,7 @@ fn verify_token(headers: &HeaderMap, expected: &str) -> Result<(), AxumStatus> {
 
 async fn record_event(state: &Arc<RwLock<ProxyState>>, ev: CapturedEvent) {
     let mut guard = state.write().await;
-    if !guard.recording || !is_in_scope(&ev.url, &guard.allowed_scopes) {
+    if !guard.recording || !is_in_scope(&ev.url, &guard.allowed_scopes, ev.method == "CONNECT") {
         return;
     }
     if guard.events.len() >= MAX_CAPTURE_ENTRIES {
@@ -133,17 +153,31 @@ async fn record_event(state: &Arc<RwLock<ProxyState>>, ev: CapturedEvent) {
     guard.events.push_back(ev);
 }
 
+fn reply(status: StatusCode, message: &'static str) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from_static(message.as_bytes())));
+    *response.status_mut() = status;
+    response
+}
+
 async fn handle_proxy_request(
     req: Request<Incoming>,
     state: Arc<RwLock<ProxyState>>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     if req.method() == Method::CONNECT {
-        let Some(authority) = req.uri().authority().map(|a| a.to_string()) else {
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from_static(b"Missing CONNECT authority")))
-                .unwrap());
+        let Some((authority, host, port)) = req.uri().authority().and_then(|a| {
+            let port = a.port_u16()?;
+            // Userinfo would make the checked host differ from the dialled one.
+            (!a.as_str().contains('@')).then(|| (a.to_string(), a.host().to_string(), port))
+        }) else {
+            return Ok(reply(StatusCode::BAD_REQUEST, "CONNECT requires host:port"));
         };
+        let allowed = {
+            let guard = state.read().await;
+            is_in_scope(&format!("https://{authority}"), &guard.allowed_scopes, true)
+        };
+        if !allowed {
+            return Ok(reply(StatusCode::FORBIDDEN, "CONNECT target is outside the authorized scope"));
+        }
 
         let tunnel_url = format!("https://{authority}");
         record_event(
@@ -166,7 +200,8 @@ async fn handle_proxy_request(
         tokio::spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
-                    if let Ok(mut server) = TcpStream::connect(&authority).await {
+                    let dial_host = host.trim_start_matches('[').trim_end_matches(']');
+                    if let Ok(mut server) = TcpStream::connect((dial_host, port)).await {
                         let mut client_io = TokioIo::new(upgraded);
                         let _ = copy_bidirectional(&mut client_io, &mut server).await;
                     }
@@ -191,11 +226,20 @@ async fn handle_proxy_request(
             .unwrap());
     };
 
+    let allowed = {
+        let guard = state.read().await;
+        is_in_scope(&target_url, &guard.allowed_scopes, false)
+    };
+    if !allowed {
+        return Ok(reply(StatusCode::FORBIDDEN, "Request target is outside the authorized scope"));
+    }
+
     let mut req_headers_redacted = HashMap::new();
     let mut forward_headers: Vec<(String, String)> = Vec::new();
     for (hk, hv) in req.headers() {
         let name = hk.as_str().to_string();
-        if name.eq_ignore_ascii_case("proxy-connection") {
+        // Host is derived from the scope-checked URL, never taken from the client.
+        if name.eq_ignore_ascii_case("proxy-connection") || name.eq_ignore_ascii_case("host") {
             continue;
         }
         if let Ok(val) = hv.to_str() {
@@ -334,21 +378,55 @@ async fn ctrl_clear(
     Ok(Json(json!({ "cleared": true })))
 }
 
-#[tokio::main]
-async fn main() {
+async fn serve_proxy(listener: TcpListener, state: Arc<RwLock<ProxyState>>) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let proxy_state = state.clone();
+        tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req| handle_proxy_request(req, proxy_state.clone()));
+            let _ = http1::Builder::new()
+                .preserve_header_case(true)
+                .title_case_headers(true)
+                .serve_connection(io, svc)
+                .with_upgrades()
+                .await;
+        });
+    }
+}
+
+fn new_state(runner_token: String, allowed_scopes: Vec<String>) -> Arc<RwLock<ProxyState>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(Policy::none())
         .build()
         .expect("Failed to initialize proxy HTTP client");
 
-    let state = Arc::new(RwLock::new(ProxyState {
+    Arc::new(RwLock::new(ProxyState {
         recording: true,
-        allowed_scopes: Vec::new(),
+        allowed_scopes,
         events: VecDeque::with_capacity(MAX_CAPTURE_ENTRIES),
         client,
-        runner_token: env::var("AISEC_RUNNER_TOKEN").unwrap_or_default(),
-    }));
+        runner_token,
+    }))
+}
+
+#[tokio::main]
+async fn main() {
+    let runner_token = env::var("AISEC_RUNNER_TOKEN").unwrap_or_default();
+    if let Err(reason) = check_runner_token(&runner_token) {
+        eprintln!("aisec-proxy refusing to start: {reason}");
+        std::process::exit(1);
+    }
+    let allowed_scopes = env::var("AISEC_PROXY_ALLOWED_SCOPES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let state = new_state(runner_token, allowed_scopes);
 
     // Spawn Control API on 0.0.0.0:17489
     let ctrl_state = state.clone();
@@ -369,20 +447,81 @@ async fn main() {
     // Proxy listener on 0.0.0.0:17488
     let addr: SocketAddr = ([0, 0, 0, 0], 17488).into();
     let listener = TcpListener::bind(addr).await.expect("Failed to bind proxy 0.0.0.0:17488");
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
-        };
-        let proxy_state = state.clone();
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let svc = service_fn(move |req| handle_proxy_request(req, proxy_state.clone()));
-            let _ = http1::Builder::new()
-                .preserve_header_case(true)
-                .title_case_headers(true)
-                .serve_connection(io, svc)
-                .with_upgrades()
-                .await;
-        });
+    serve_proxy(listener, state).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn scopes(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn empty_expected_token_rejects_every_caller() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(verify_token(&headers, ""), Err(AxumStatus::UNAUTHORIZED));
+        headers.insert("x-runner-token", "anything".parse().unwrap());
+        assert_eq!(verify_token(&headers, ""), Err(AxumStatus::UNAUTHORIZED));
+        assert_eq!(verify_token(&headers, "anything"), Ok(()));
+    }
+
+    #[test]
+    fn refuses_to_start_with_empty_or_published_token() {
+        assert!(check_runner_token("").is_err());
+        assert!(check_runner_token(DEFAULT_RUNNER_TOKEN).is_err());
+        assert!(check_runner_token("CHANGE_ME_LATER").is_err());
+        assert!(check_runner_token("a-random-secret").is_ok());
+    }
+
+    #[test]
+    fn scope_fails_closed_and_respects_boundaries() {
+        assert!(!is_in_scope("http://example.com/", &[], false));
+        assert!(!is_in_scope("https://example.com:443", &[], true));
+
+        let url_scope = scopes(&["https://123.com/api"]);
+        assert!(is_in_scope("https://123.com/api/users", &url_scope, false));
+        assert!(!is_in_scope("https://123.com/apix", &url_scope, false));
+        assert!(!is_in_scope("https://123.com.evil.com/api", &url_scope, false));
+        assert!(is_in_scope("https://123.com:443", &url_scope, true));
+        assert!(!is_in_scope("https://123.com:22", &url_scope, true));
+
+        let hosts = scopes(&["localhost:17430", "secure.example:443", "*.wild.example"]);
+        assert!(is_in_scope("http://localhost:17430/a", &hosts, false));
+        assert!(!is_in_scope("http://localhost:5432/", &hosts, false));
+        assert!(is_in_scope("https://secure.example:443", &hosts, true));
+        assert!(is_in_scope("https://api.wild.example:443", &hosts, true));
+        assert!(!is_in_scope("https://evilwild.example:443", &hosts, true));
+    }
+
+    async fn status_line(proxy: SocketAddr, request: String) -> String {
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string()
+    }
+
+    #[tokio::test]
+    async fn connect_and_http_are_refused_outside_scope() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let state = new_state("a-random-secret".to_string(), Vec::new());
+        tokio::spawn(serve_proxy(listener, state.clone()));
+
+        let connect = format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n\r\n");
+        assert!(status_line(proxy, connect.clone()).await.contains("403"), "empty scope must refuse");
+
+        state.write().await.allowed_scopes = scopes(&[&target_addr.to_string()]);
+        assert!(status_line(proxy, connect).await.contains("200"));
+
+        let other = "CONNECT other.invalid:443 HTTP/1.1\r\nHost: other.invalid:443\r\n\r\n".to_string();
+        assert!(status_line(proxy, other).await.contains("403"));
+        let http = "GET http://other.invalid/ HTTP/1.1\r\nHost: other.invalid\r\n\r\n".to_string();
+        assert!(status_line(proxy, http).await.contains("403"));
     }
 }
