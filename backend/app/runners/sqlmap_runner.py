@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -18,6 +19,35 @@ from app.core.cpu_guard import CpuGovernor
 from app.core.scope_guard import ScopeGuard
 from app.core.security import LogRedactor
 from app.runners.base_runner import BaseRunner, LogSink, RunnerResult
+
+def write_sqlmap_config(directory: Path, payload: dict[str, Any]) -> Path:
+    """Write the target and its credentials to a 0600 sqlmap config file so none of it reaches argv."""
+
+    def one_line(value: Any) -> str:
+        return re.sub(r"[\r\n]+", " ", str(value))
+
+    def block(lines: list[str]) -> str:
+        return "\n ".join(lines)  # indented lines continue the value in sqlmap's INI parser
+
+    request = [f"method = {one_line(payload.get('method', 'GET')).upper()}"]
+    if payload.get("data"):
+        request.append(f"data = {block(str(payload['data']).splitlines())}")
+    if payload.get("cookie"):
+        request.append(f"cookie = {one_line(payload['cookie'])}")
+    headers = [
+        f"{one_line(k)}: {one_line(v)}"
+        for k, v in (payload.get("headers") or {}).items()
+        if str(k).lower() != "cookie"
+    ]
+    if headers:
+        request.append(f"headers = {block(headers)}")
+
+    path = directory / "request.ini"
+    content = "\n".join(["[Target]", f"url = {one_line(payload['target_url'])}", "[Request]", *request, ""])
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(content)
+    return path
+
 
 PARAM_RE = re.compile(r"Parameter:\s*([^\r\n]+)", re.IGNORECASE)
 TYPE_RE = re.compile(r"Type:\s*([^\r\n]+)", re.IGNORECASE)
@@ -170,6 +200,10 @@ class SqlmapRunner(BaseRunner):
                 "timeout_seconds": 90,
                 "redact": self.redactor.enabled,
             }
+            if scope_guard.rate_limiter:
+                rps = scope_guard.rate_limiter.rps
+                payload["delay_seconds"] = 1.0 / rps
+                payload["timeout_seconds"] = min(300, 90 + 200 // rps)
 
             exec_out = await self._execute(settings.RUNNER_MODE, settings.RUNNER_SERVICE_URL, settings.AISEC_RUNNER_TOKEN, payload)
             stdout = self.redactor.redact_text(exec_out.get("stdout", ""))
@@ -210,8 +244,11 @@ class SqlmapRunner(BaseRunner):
             return []
 
         if mode == "remote":
+            rps = scope_guard.rate_limiter.rps if scope_guard.rate_limiter else None
+            # Paced probing takes longer: allow for ~48 requests per target at the configured rate.
+            timeout = 90.0 + (len(targets[:100]) * 48 / rps if rps else 0)
             try:
-                async with httpx.AsyncClient(timeout=90.0) as client:
+                async with httpx.AsyncClient(timeout=timeout) as client:
                     resp = await client.post(
                         f"{service_url.rstrip('/')}/run/inject-fast",
                         json={
@@ -228,6 +265,7 @@ class SqlmapRunner(BaseRunner):
                             "headers": auth_headers or {},
                             "cookie": cookie,
                             "concurrency": 12,
+                            "rate_limit_rps": rps,
                             "redact": self.redactor.enabled,
                         },
                         headers={"X-Runner-Token": runner_token},
@@ -247,7 +285,7 @@ class SqlmapRunner(BaseRunner):
             except Exception as exc:
                 await self.emit_log("WARN", f"Rust /run/inject-fast unavailable ({exc}); falling back to async Python fast injector.")
 
-        return await self._run_python_fast_inject(targets, auth_headers, cookie, result)
+        return await self._run_python_fast_inject(targets, auth_headers, cookie, result, scope_guard)
 
     async def _run_python_fast_inject(
         self,
@@ -255,6 +293,7 @@ class SqlmapRunner(BaseRunner):
         auth_headers: dict[str, str] | None,
         cookie: str | None,
         result: RunnerResult,
+        scope_guard: ScopeGuard | None = None,
     ) -> list[dict[str, Any]]:
         findings: list[dict[str, Any]] = []
         headers = dict(auth_headers or {})
@@ -262,6 +301,11 @@ class SqlmapRunner(BaseRunner):
             headers["Cookie"] = cookie
 
         sem = asyncio.Semaphore(8)
+
+        async def send(client: httpx.AsyncClient, *args: Any, **kwargs: Any) -> httpx.Response:
+            if scope_guard:
+                await scope_guard.throttle()
+            return await client.request(*args, **kwargs)
 
         async def probe_target(client: httpx.AsyncClient, t: dict[str, Any]) -> None:
             method = str(t.get("method", "GET")).upper()
@@ -274,7 +318,8 @@ class SqlmapRunner(BaseRunner):
 
             async with sem:
                 try:
-                    base_resp = await client.request(
+                    base_resp = await send(
+                        client,
                         method,
                         url,
                         content=body.encode("utf-8") if body and method != "GET" else None,
@@ -301,7 +346,8 @@ class SqlmapRunner(BaseRunner):
                             vh = dict(t_headers)
                             if vec["content_type"]:
                                 vh["Content-Type"] = vec["content_type"]
-                            pr = await client.request(
+                            pr = await send(
+                                client,
                                 vec["method"],
                                 vec["url"],
                                 content=vec["body"].encode("utf-8") if vec["body"] and vec["method"] != "GET" else None,
@@ -336,8 +382,8 @@ class SqlmapRunner(BaseRunner):
                             if vf["content_type"]:
                                 hf["Content-Type"] = vf["content_type"]
                             rt, rf = await asyncio.gather(
-                                client.request(vt["method"], vt["url"], content=vt["body"].encode("utf-8") if vt["body"] and vt["method"] != "GET" else None, headers=ht),
-                                client.request(vf["method"], vf["url"], content=vf["body"].encode("utf-8") if vf["body"] and vf["method"] != "GET" else None, headers=hf),
+                                send(client, vt["method"], vt["url"], content=vt["body"].encode("utf-8") if vt["body"] and vt["method"] != "GET" else None, headers=ht),
+                                send(client, vf["method"], vf["url"], content=vf["body"].encode("utf-8") if vf["body"] and vf["method"] != "GET" else None, headers=hf),
                             )
                             len_diff = abs(len(rt.text or "") - len(rf.text or ""))
                             if base_status < 500 and (rt.status_code != rf.status_code or len_diff > max(80, base_len // 5)):
@@ -383,8 +429,8 @@ class SqlmapRunner(BaseRunner):
             try:
                 cmd = [
                     *sqlmap_exec,
-                    "-u",
-                    payload["target_url"],
+                    "-c",
+                    str(write_sqlmap_config(tmp_dir, payload)),
                     "--batch",
                     "--disable-coloring",
                     "--risk",
@@ -394,16 +440,8 @@ class SqlmapRunner(BaseRunner):
                     "--output-dir",
                     str(tmp_dir),
                 ]
-                method = str(payload.get("method", "GET")).upper()
-                if method != "GET":
-                    cmd.extend(["--method", method])
-                if payload.get("data"):
-                    cmd.extend(["--data", str(payload["data"])])
-                if payload.get("cookie"):
-                    cmd.extend(["--cookie", str(payload["cookie"])])
-                for hk, hv in (payload.get("headers") or {}).items():
-                    if str(hk).lower() != "cookie":
-                        cmd.extend(["--header", f"{hk}: {hv}"])
+                if payload.get("delay_seconds"):
+                    cmd.extend(["--delay", f"{payload['delay_seconds']:.3f}", "--threads", "1"])
 
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -432,7 +470,7 @@ class SqlmapRunner(BaseRunner):
 
         # Default: remote runners container
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient(timeout=payload["timeout_seconds"] + 30.0) as client:
                 resp = await client.post(
                     f"{service_url.rstrip('/')}/run/sqlmap",
                     json=payload,

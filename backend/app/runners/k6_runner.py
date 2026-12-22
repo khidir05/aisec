@@ -42,6 +42,7 @@ def build_k6_script(
     duration_seconds: int,
     auth_headers: dict[str, str] | None = None,
     steps: int = 5,
+    rps: int | None = None,
 ) -> str:
     """Build a Grafana k6 step-ramp script tracking per-step latency, errors, and breaking point."""
     stages = compute_k6_stages(vus, duration_seconds, steps=steps)
@@ -60,6 +61,7 @@ def build_k6_script(
     headers_json = json.dumps(auth_headers or {})
     urls_json = json.dumps(endpoints)
     stage_ends_json = json.dumps(stage_ends_sec)
+    rps_option = f"\n  rps: {int(rps)}," if rps else ""
 
     return f"""import http from 'k6/http';
 import {{ check, sleep }} from 'k6';
@@ -115,7 +117,7 @@ function resolveStepIndex() {{
   return STEP_COUNT - 1;
 }}
 
-export const options = {{
+export const options = {{{rps_option}
   summaryTrendStats: ['avg', 'min', 'med', 'max', 'p(90)', 'p(95)'],
   gracefulStop: '3s',
   stages: [
@@ -211,7 +213,10 @@ class K6Runner(BaseRunner):
             effective_duration,
             auth_headers=auth_headers,
             steps=safe_steps,
+            rps=scope_guard.rate_limiter.rps if scope_guard.rate_limiter else None,
         )
+        if scope_guard.rate_limiter:
+            await self.emit_log("INFO", f"Load test is capped at the scan rate limit of {scope_guard.rate_limiter.rps} req/s.")
         await self.emit_log(
             "INFO",
             f"Running Step-Ramp Load Test (max_vus={safe_vus}, steps={safe_steps}, duration={effective_duration}s) on {len(urls)} endpoint(s)...",
@@ -530,9 +535,8 @@ class K6Runner(BaseRunner):
             tmp_dir = Path(tempfile.mkdtemp(prefix="aisec_k6_local_"))
             proc: asyncio.subprocess.Process | None = None
             try:
-                script_path = tmp_dir / "script.js"
+                # The script embeds auth headers, so it goes over stdin and never touches disk.
                 summary_path = tmp_dir / "summary.json"
-                script_path.write_text(script_js, encoding="utf-8")
                 k6_env = os.environ.copy()
                 k6_env["GOMAXPROCS"] = str(max(1, gomaxprocs))
                 proc = await asyncio.create_subprocess_exec(
@@ -541,13 +545,16 @@ class K6Runner(BaseRunner):
                     "--no-color",
                     "--summary-export",
                     str(summary_path),
-                    str(script_path),
+                    "-",
                     env=k6_env,
+                    stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
                 try:
-                    out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+                    out_b, err_b = await asyncio.wait_for(
+                        proc.communicate(script_js.encode("utf-8")), timeout=timeout_seconds
+                    )
                 except asyncio.TimeoutError:
                     proc.kill()
                     await proc.wait()

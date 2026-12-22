@@ -1,7 +1,9 @@
 //! Shared secret redaction, scope checks, and memory zeroization helpers.
 
 use regex::Regex;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::{sync::Mutex, time::Instant};
 use url::Url;
 
 pub const REDACTED_MARKER: &str = "***REDACTED***";
@@ -82,4 +84,48 @@ pub fn is_url_in_scope(candidate: &str, allowed_scopes: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Token bucket with a burst of one: at most `rps` requests per second, evenly spaced.
+pub struct RateLimiter {
+    interval: Duration,
+    next_slot: Mutex<Instant>,
+}
+
+impl RateLimiter {
+    pub fn new(rps: Option<u32>) -> Option<Arc<Self>> {
+        let rps = rps.filter(|r| *r > 0)?;
+        Some(Arc::new(Self {
+            interval: Duration::from_secs(1) / rps,
+            next_slot: Mutex::new(Instant::now()),
+        }))
+    }
+
+    pub async fn acquire(&self) {
+        let mut next_slot = self.next_slot.lock().await;
+        tokio::time::sleep_until(*next_slot).await;
+        *next_slot = Instant::now() + self.interval;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn limiter_spaces_concurrent_requests() {
+        let limiter = RateLimiter::new(Some(20)).unwrap();
+        let start = Instant::now();
+        let tasks: Vec<_> = (0..5)
+            .map(|_| {
+                let l = limiter.clone();
+                tokio::spawn(async move { l.acquire().await })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert!(RateLimiter::new(None).is_none());
+    }
 }
