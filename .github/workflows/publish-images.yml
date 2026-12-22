@@ -4,13 +4,58 @@ on:
   push:
     branches: ["main"]
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
 
+permissions:
+  contents: read
+
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install backend dependencies
+        run: |
+          pip install -r backend/requirements.txt ruff==0.17.8
+          python -m playwright install --with-deps chromium
+
+      - name: Lint backend (syntax errors and undefined names)
+        run: ruff check --select E9,F63,F7,F82 backend
+
+      - name: Test backend
+        working-directory: backend
+        run: pytest -q
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Lint and type-check frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run lint
+          npx tsc --noEmit
+
+      - name: Test proxy
+        run: cargo test --manifest-path proxy/Cargo.toml
+
+      - name: Test runners
+        run: cargo test --manifest-path runners-image/Cargo.toml
+
   build-and-push:
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -59,6 +104,13 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: mode=max
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.licenses=Apache-2.0
+          # :latest moves only on a release tag; pushes to main publish :main.
           tags: |
-            ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/aisec-${{ matrix.name }}:latest
             ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/aisec-${{ matrix.name }}:${{ github.ref_name }}
+            ${{ startsWith(github.ref, 'refs/tags/v') && format('{0}/{1}/aisec-{2}:latest', env.REGISTRY, steps.meta.outputs.owner, matrix.name) || '' }}
