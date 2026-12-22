@@ -374,6 +374,64 @@ def test_metadata_cannot_be_reached_through_allowed_scopes(fake_dns):
     assert not guard.is_url_in_scope("http://sneaky.lan.example/")
 
 
+# --- F-10: no derivable encryption key --------------------------------------
+
+
+def test_app_refuses_to_start_without_a_real_encryption_key(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(get_settings(), "AISEC_ENCRYPTION_KEY", "")
+    with pytest.raises(RuntimeError, match="AISEC_ENCRYPTION_KEY"):
+        with TestClient(app):
+            pass
+    monkeypatch.setattr(get_settings(), "AISEC_ENCRYPTION_KEY", "CHANGE_ME_GENERATE_32_BYTE_BASE64_KEY_HERE")
+    with pytest.raises(RuntimeError, match="AISEC_ENCRYPTION_KEY"):
+        with TestClient(app):
+            pass
+
+
+# --- F-11: crawler body cap --------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_crawler_caps_oversized_and_undeclared_bodies(monkeypatch):
+    from app.runners import crawler as crawler_module
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/huge":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", "999999999")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                payload = b"<html>" + b"x" * 4096
+                for _ in range(20):
+                    self.wfile.write(b"%x\r\n" % len(payload) + payload + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        async with __import__("httpx").AsyncClient(timeout=10.0) as client:
+            monkeypatch.setattr(crawler_module, "MAX_RESPONSE_BYTES", 8192)
+            declared = await crawler_module.fetch_capped(client, f"{base}/huge")
+            assert declared.status_code == 200 and declared.content == b""
+            streamed = await crawler_module.fetch_capped(client, f"{base}/stream")
+            assert len(streamed.content) <= 8192
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # --- F-01 / SEC-04: installer -----------------------------------------------
 
 
@@ -438,6 +496,15 @@ def test_installer_upgrade_adds_a_token_and_keeps_existing_settings(tmp_path):
     assert env["AISEC_ADMIN_TOKEN"] in output
     assert env["AISEC_RUNNER_TOKEN"] != "aisec_internal_runner_token_change_me"
     assert stat.S_IMODE((install / ".env").stat().st_mode) == 0o600
+
+    # A second upgrade from the old pre-key format gets a generated key (F-10),
+    # and an existing admin token is neither replaced nor printed again.
+    (install / ".env").write_text("AISEC_ENCRYPTION_KEY=\nAISEC_ADMIN_TOKEN=already-set\n")
+    second = _run_installer(tmp_path)
+    env = _env_of(tmp_path)
+    assert len(env["AISEC_ENCRYPTION_KEY"]) >= 40
+    assert env["AISEC_ADMIN_TOKEN"] == "already-set"
+    assert "already-set" not in second and "SAVE THIS" not in second
 
 
 @posix_installer

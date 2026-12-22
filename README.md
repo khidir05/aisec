@@ -101,6 +101,14 @@ An optional local vulnerable target service can be started on port `17430` for s
 - **Rate limit.** Each scan sends at most `rate_limit_rps` requests per second to the target (default 10, capped by `AISEC_MAX_RATE_LIMIT_RPS`). Raise it in the scan wizard when load testing for a breaking point. The limit is per scan, not global, and does not cover the manual Repeater.
 - **Proxy.** Port `17488` is published on `127.0.0.1` only, and forwards nothing until a scan (or `AISEC_PROXY_ALLOWED_SCOPES`) puts the host in scope.
 - **Cloud metadata.** Link-local and cloud metadata addresses are always refused as targets.
+- **Encryption key.** The backend refuses to start without a real `AISEC_ENCRYPTION_KEY` (the installers generate one). Saved credentials are encrypted with it, so changing it means re-entering stored API keys and Crucial Keys.
+- **Crawler body cap.** The crawler streams responses and stops after 2 MB per body, so an enormous or slow-drip target cannot exhaust worker memory.
+
+### Upgrading an existing install
+
+1. Run the installer again (or `git pull && docker compose up --build -d`). Nothing locks you out: an `.env` without `AISEC_ADMIN_TOKEN` gets one generated and printed once (also stored in `.env`; `docker compose exec backend python -m app.core.admin_auth` shows it), and a missing or placeholder `AISEC_ENCRYPTION_KEY`/`AISEC_RUNNER_TOKEN` is generated/rotated for you.
+2. If your `AISEC_ENCRYPTION_KEY` was unset before, credentials saved by the old fallback encryption must be re-entered once.
+3. Point your browser at the dashboard and enter the admin token when prompted.
 
 ---
 
