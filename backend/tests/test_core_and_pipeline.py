@@ -1984,7 +1984,12 @@ async def test_local_ai_terminal_exec_status_clear_and_disable_guard(monkeypatch
     from app.core.config import get_settings
     from app.main import app
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    monkeypatch.setattr(get_settings(), "AISEC_ENABLE_WEB_TERMINAL", True)
+    monkeypatch.setattr(get_settings(), "AISEC_ADMIN_TOKEN", "term-test-token")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers={"X-AISec-Token": "term-test-token"}
+    ) as client:
         cl = await client.post("/api/ai/local/terminal/clear")
         assert cl.status_code == 200
 
