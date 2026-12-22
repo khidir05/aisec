@@ -67,6 +67,15 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # F-10: fail fast with an operator-facing error instead of silently encrypting
+    # saved credentials with a key derivable from other .env values.
+    key = get_settings().AISEC_ENCRYPTION_KEY.strip()
+    if not key or key.startswith("CHANGE_ME"):
+        raise RuntimeError(
+            "Refusing to start: AISEC_ENCRYPTION_KEY is missing or still the placeholder "
+            '(python -c "import secrets; print(secrets.token_urlsafe(32))" to generate one; '
+            "the installers set it automatically)."
+        )
     await init_db()
     await ensure_admin_token()
     yield

@@ -48,18 +48,13 @@ _WARNED_DEFAULT_KEY = False
 
 
 def _derive_key(raw_key: str | None) -> bytes:
-    """Return a 32-byte AES-256 key from config or a cluster-consistent fallback key."""
-    global _WARNED_DEFAULT_KEY
-    if not raw_key or raw_key.startswith("CHANGE_ME"):
-        settings = get_settings()
-        if not _WARNED_DEFAULT_KEY:
-            logger.warning(
-                "AISEC_ENCRYPTION_KEY is not configured; deriving fallback key from cluster config. "
-                "Set AISEC_ENCRYPTION_KEY in .env for production."
-            )
-            _WARNED_DEFAULT_KEY = True
-        material = f"aisec-fallback|{settings.AISEC_RUNNER_TOKEN}|{settings.DATABASE_URL}"
-        return hashlib.sha256(material.encode("utf-8")).digest()
+    """Return a 32-byte AES-256 key from config (F-10: no more derivable fallback key)."""
+    if not raw_key or raw_key.strip().startswith("CHANGE_ME"):
+        raise RuntimeError(
+            "AISEC_ENCRYPTION_KEY is missing or still the placeholder, so credentials cannot be stored safely. "
+            'Generate one (python -c "import secrets; print(secrets.token_urlsafe(32))") and set '
+            "AISEC_ENCRYPTION_KEY in .env - the installers do this for you."
+        )
     try:
         decoded = base64.urlsafe_b64decode(raw_key.encode("utf-8"))
         if len(decoded) == 32:

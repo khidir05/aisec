@@ -64,10 +64,11 @@ function Write-EnvIfMissing {
         if (-not $runner -or $runner -eq "aisec_internal_runner_token_change_me" -or $runner -like "CHANGE_ME*") {
             $lines = Set-EnvValue $lines "AISEC_RUNNER_TOKEN" (New-Secret 24)
             Write-Warning "Replaced the missing or default AISEC_RUNNER_TOKEN."
-            $encryption = Get-EnvValue $lines "AISEC_ENCRYPTION_KEY"
-            if (-not $encryption -or $encryption -like "CHANGE_ME*") {
-                Write-Warning "AISEC_ENCRYPTION_KEY is unset, so saved API keys and credentials must be re-entered."
-            }
+        }
+        $encryption = Get-EnvValue $lines "AISEC_ENCRYPTION_KEY"
+        if (-not $encryption -or $encryption -like "CHANGE_ME*") {
+            $lines = Set-EnvValue $lines "AISEC_ENCRYPTION_KEY" (New-Secret 32)
+            Write-Warning "AISEC_ENCRYPTION_KEY was unset or the placeholder; one was generated. Credentials saved by the old fallback encryption must be re-entered."
         }
         if (-not (Get-EnvValue $lines "AISEC_ADMIN_TOKEN")) {
             if ($AllowOpen) {

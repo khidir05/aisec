@@ -75,9 +75,12 @@ upgrade_env() {
     ""|aisec_internal_runner_token_change_me|CHANGE_ME*)
       set_env_value "$env_file" AISEC_RUNNER_TOKEN "$(generate_b64 24)"
       echo "[WARN] Replaced the missing or default AISEC_RUNNER_TOKEN in $env_file."
-      case "$(env_value "$env_file" AISEC_ENCRYPTION_KEY)" in
-        ""|CHANGE_ME*) echo "[WARN] AISEC_ENCRYPTION_KEY is unset, so saved API keys and credentials must be re-entered." ;;
-      esac
+      ;;
+  esac
+  case "$(env_value "$env_file" AISEC_ENCRYPTION_KEY)" in
+    ""|CHANGE_ME*)
+      set_env_value "$env_file" AISEC_ENCRYPTION_KEY "$(generate_b64 32)"
+      echo "[WARN] AISEC_ENCRYPTION_KEY was unset or the placeholder; one was generated. Credentials saved by the old fallback encryption must be re-entered."
       ;;
   esac
   if [ -z "$(env_value "$env_file" AISEC_ADMIN_TOKEN)" ]; then
