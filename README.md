@@ -106,3 +106,11 @@ Internal-only Docker network services (`postgres:5432`, `redis:6379`, `zap:17480
 ## Publishing Pre-Built Images (For Maintainers)
 
 Push to `main` or tag a release (`v*`) on GitHub to trigger `.github/workflows/publish-images.yml`, which builds and publishes `aisec-backend`, `aisec-frontend`, `aisec-runners`, and `aisec-proxy` to `ghcr.io/khidir05/...`.
+
+---
+
+## Licence
+
+aisec is licensed under the [Apache License, Version 2.0](LICENSE).
+
+Unless you state otherwise, a contribution you intentionally submit for inclusion in this project is licensed under the same terms, as set out in section 5 of the licence.
