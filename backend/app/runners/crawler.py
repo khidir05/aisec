@@ -20,6 +20,24 @@ from app.core.scope_guard import ScopeGuard
 from app.core.security import LogRedactor
 from app.runners.base_runner import LogSink, RunnerResult
 
+# F-11: never buffer more than this from a single response, so a huge or
+# slow-drip target cannot OOM the worker.
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+async def fetch_capped(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    """GET url streaming, aborting once the body passes MAX_RESPONSE_BYTES."""
+    async with client.stream("GET", url) as resp:
+        declared = resp.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
+            return httpx.Response(resp.status_code, headers=resp.headers, content=b"")
+        body = bytearray()
+        async for chunk in resp.aiter_bytes():
+            body.extend(chunk)
+            if len(body) >= MAX_RESPONSE_BYTES:
+                break
+        return httpx.Response(resp.status_code, headers=resp.headers, content=bytes(body[:MAX_RESPONSE_BYTES]))
+
 SKIP_CRAWL_EXTENSIONS = frozenset(
     {
         ".png",
@@ -733,7 +751,7 @@ class DeepCrawler:
                 try:
                     await self.scope_guard.throttle()
                     t0 = time.perf_counter()
-                    resp = await client.get(url)
+                    resp = await fetch_capped(client, url)
                     latency_ms = int((time.perf_counter() - t0) * 1000)
 
                     # Do not clutter report with speculative /robots.txt or /sitemap.xml 404s
@@ -825,7 +843,7 @@ class DeepCrawler:
             async def fetch_script(script_url: str) -> None:
                 try:
                     await self.scope_guard.throttle()
-                    resp = await client.get(script_url)
+                    resp = await fetch_capped(client, script_url)
                     if resp.status_code >= 400:
                         return
                     content_type = resp.headers.get("content-type", "application/javascript")
@@ -901,7 +919,7 @@ class DeepCrawler:
         async def check_reflection(orig_url: str, param_name: str, test_url: str) -> None:
             try:
                 await self.scope_guard.throttle()
-                resp = await client.get(test_url)
+                resp = await fetch_capped(client, test_url)
                 ct = resp.headers.get("content-type", "").lower()
                 if "html" in ct and probe_payload in resp.text:
                     await self._log("WARN", f"[PROBE] GET {resp.status_code} {test_url} -> reflected param '{param_name}'")
