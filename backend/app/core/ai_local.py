@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,6 +19,25 @@ from urllib.parse import urlparse
 import httpx
 
 MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$")
+
+# Pinned to a release tag and verified before execution; bump version and checksum together.
+OLLAMA_INSTALL_VERSION = "0.40.25"
+OLLAMA_INSTALL_SCRIPT_URL = (
+    f"https://raw.githubusercontent.com/ollama/ollama/v{OLLAMA_INSTALL_VERSION}/scripts/install.sh"
+)
+OLLAMA_INSTALL_SCRIPT_SHA256 = "17659c2456c9e65a3b11056b76da51774911cb822f47bf44f7f3ecc0c40528a8"
+
+TERMINAL_COMMANDS: tuple[tuple[str, ...], ...] = (
+    ("ollama", "--version"),
+    ("ollama", "list"),
+    ("ollama", "ps"),
+    ("which", "ollama", "python3", "pip", "uv"),
+    ("pip", "install", "vllm"),
+    ("pip", "install", "llama-cpp-python[server]"),
+    ("winget", "install", "-e", "--id", "Ollama.Ollama", "--accept-source-agreements", "--accept-package-agreements"),
+)
+_SECRET_ENV_PREFIXES = ("AISEC_", "POSTGRES_", "ZAP_", "BURP_")
+_SECRET_ENV_NAMES = {"DATABASE_URL", "REDIS_URL", "AI_DEFAULT_API_KEY"}
 
 RECOMMENDED_LOCAL_MODELS: list[dict[str, str]] = [
     {
@@ -424,6 +445,18 @@ async def start_ollama_pull(model_name: str, configured_base_url: str = "") -> d
         return dict(_PULL_STATE)
 
 
+async def _fetch_verified_install_script() -> bytes:
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        resp = await client.get(OLLAMA_INSTALL_SCRIPT_URL)
+        resp.raise_for_status()
+    digest = hashlib.sha256(resp.content).hexdigest()
+    if digest != OLLAMA_INSTALL_SCRIPT_SHA256:
+        raise RuntimeError(
+            f"Ollama install script checksum mismatch (got {digest}); refusing to execute it."
+        )
+    return resp.content
+
+
 async def install_or_start_ollama(configured_base_url: str = "") -> dict[str, Any]:
     """Start Ollama if CLI exists, or run OS installer cleanly when missing."""
     global _INSTALL_TASK
@@ -444,17 +477,19 @@ async def install_or_start_ollama(configured_base_url: str = "") -> dict[str, An
             }
         return {"ok": True, "action": "start_requested", "detail": "Launched 'ollama serve'; refresh detection in a few seconds."}
 
+    if Path("/.dockerenv").exists():
+        return {
+            "ok": False,
+            "supported_in_container": False,
+            "action": "manual_install",
+            "detail": "Start the bundled Ollama service from the install directory on the host: "
+            "docker compose --profile local-ai up -d ollama",
+            "setup_commands": probe["setup_commands"],
+        }
+
     if sys.platform == "win32" and shutil.which("winget"):
-        cmd = ["winget", "install", "-e", "--id", "Ollama.Ollama", "--accept-source-agreements", "--accept-package-agreements"]
         method = "winget"
-    elif sys.platform.startswith("linux") and shutil.which("curl") and shutil.which("sh"):
-        cmd = [
-            "sh",
-            "-c",
-            "if ! command -v zstd >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && [ \"$(id -u)\" = \"0\" ]; then "
-            "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends zstd; fi; "
-            "curl -fsSL https://ollama.com/install.sh | sh",
-        ]
+    elif sys.platform.startswith("linux") and shutil.which("sh"):
         method = "official_install_sh"
     else:
         return {
@@ -478,12 +513,22 @@ async def install_or_start_ollama(configured_base_url: str = "") -> dict[str, An
 
     async def _install_worker() -> None:
         try:
+            script: bytes | None = None
+            env = os.environ.copy()
+            if method == "winget":
+                cmd = ["winget", "install", "-e", "--id", "Ollama.Ollama", "--accept-source-agreements", "--accept-package-agreements"]
+            else:
+                script = await _fetch_verified_install_script()
+                cmd = ["sh", "-s"]
+                env["OLLAMA_VERSION"] = OLLAMA_INSTALL_VERSION
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.PIPE if script else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                env=env,
             )
-            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
+            out_b, _ = await asyncio.wait_for(proc.communicate(script), timeout=600)
             out_txt = out_b.decode("utf-8", errors="replace")[-2000:]
             if proc.returncode != 0:
                 raise RuntimeError(f"Installer exited with code {proc.returncode}: {out_txt}")
@@ -542,19 +587,13 @@ def _append_term_output(chunk: str) -> None:
     _TERM_STATE["output"] = combined
 
 
-def _detect_shell_name() -> str:
-    if sys.platform == "win32":
-        return "powershell"
-    return "bash" if Path("/bin/bash").exists() else "sh"
-
-
 def get_terminal_status(enabled: bool = True) -> dict[str, Any]:
     return {
         **dict(_TERM_STATE),
         "enabled": enabled,
         "in_docker": Path("/.dockerenv").exists(),
         "platform": sys.platform,
-        "shell": _detect_shell_name(),
+        "shell": "allowlisted commands",
     }
 
 
@@ -587,8 +626,24 @@ async def stop_terminal_command(enabled: bool = True) -> dict[str, Any]:
     return get_terminal_status(enabled=enabled)
 
 
+def parse_terminal_command(raw_cmd: str) -> list[str]:
+    """Return the argv for an allowlisted command; nothing is ever passed to a shell."""
+    try:
+        argv = shlex.split(raw_cmd)
+    except ValueError as exc:
+        raise ValueError(f"Could not parse command: {exc}") from exc
+    if tuple(argv) in TERMINAL_COMMANDS:
+        return argv
+    if len(argv) == 3 and argv[:2] in (["ollama", "pull"], ["ollama", "show"]) and MODEL_NAME_RE.match(argv[2]):
+        return argv
+    if argv and argv[0] == "echo":
+        return argv
+    allowed = [shlex.join(cmd) for cmd in TERMINAL_COMMANDS] + ["ollama pull <model>", "ollama show <model>", "echo <text>"]
+    raise ValueError("Command not allowed. Allowed commands: " + "; ".join(allowed))
+
+
 async def exec_terminal_command(command: str, enabled: bool = True) -> dict[str, Any]:
-    """Execute a shell command in the Local AI setup terminal and stream stdout/stderr."""
+    """Run an allowlisted command in the Local AI setup terminal and stream stdout/stderr."""
     global _TERM_PROC, _TERM_TASK
     if not enabled:
         raise PermissionError("Web terminal is disabled (AISEC_ENABLE_WEB_TERMINAL=false).")
@@ -597,41 +652,19 @@ async def exec_terminal_command(command: str, enabled: bool = True) -> dict[str,
     if not raw_cmd:
         raise ValueError("Command cannot be empty.")
 
+    if raw_cmd in {"clear", "cls"}:
+        return clear_terminal_output(enabled=enabled)
+    argv = parse_terminal_command(raw_cmd)
+
     async with _TERM_LOCK:
         if _TERM_STATE.get("running"):
             raise RuntimeError("Another command is still running. Click Stop before running a new command.")
 
-        if raw_cmd == "clear" or raw_cmd == "cls":
-            _TERM_STATE["output"] = ""
-            return get_terminal_status(enabled=enabled)
-
-        # Handle standalone `cd <path>` persistently across commands
-        cd_match = re.match(r"^cd(?:\s+(.+))?$", raw_cmd)
-        if cd_match and not any(op in raw_cmd for op in ("&&", "||", ";", "|")):
-            target_raw = (cd_match.group(1) or "").strip().strip('"').strip("'")
-            target_path = Path.home() if not target_raw or target_raw == "~" else (Path(_TERM_STATE["cwd"]) / target_raw).resolve()
-            _append_term_output(f"\n$ {raw_cmd}\n")
-            if target_path.is_dir():
-                _TERM_STATE["cwd"] = str(target_path)
-                _TERM_STATE["last_command"] = raw_cmd
-                _TERM_STATE["exit_code"] = 0
-                _TERM_STATE["finished_at"] = _utc_now_iso()
-            else:
-                _append_term_output(f"cd: no such directory: {target_path}\n")
-                _TERM_STATE["last_command"] = raw_cmd
-                _TERM_STATE["exit_code"] = 1
-                _TERM_STATE["finished_at"] = _utc_now_iso()
-            return get_terminal_status(enabled=enabled)
-
-        if sys.platform == "win32":
-            ps_cmd = f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {raw_cmd}"
-            argv = ["powershell", "-NoProfile", "-Command", ps_cmd]
-        elif Path("/bin/bash").exists():
-            argv = ["/bin/bash", "-lc", raw_cmd]
-        else:
-            argv = ["/bin/sh", "-c", raw_cmd]
-
-        env = os.environ.copy()
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(_SECRET_ENV_PREFIXES) and k not in _SECRET_ENV_NAMES
+        }
         env["TERM"] = "xterm-256color"
         env["PYTHONUNBUFFERED"] = "1"
         env["DEBIAN_FRONTEND"] = "noninteractive"
@@ -647,13 +680,18 @@ async def exec_terminal_command(command: str, enabled: bool = True) -> dict[str,
             }
         )
 
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=_TERM_STATE["cwd"] if Path(_TERM_STATE["cwd"]).is_dir() else None,
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=_TERM_STATE["cwd"] if Path(_TERM_STATE["cwd"]).is_dir() else None,
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        except FileNotFoundError:
+            _append_term_output(f"{argv[0]}: command not found\n")
+            _TERM_STATE.update({"running": False, "exit_code": 127, "finished_at": _utc_now_iso()})
+            return get_terminal_status(enabled=enabled)
         _TERM_PROC = proc
 
         async def _stream_worker() -> None:

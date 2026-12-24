@@ -636,11 +636,13 @@ def test_proxy_status_endpoint():
         assert body["proxy_port"] == 17488
 
 
-def test_secret_vault_fallback_consistent_across_instances():
-    v1 = SecretVault(key_material="")
-    v2 = SecretVault(key_material="CHANGE_ME_GENERATE_32_BYTE_BASE64_KEY_HERE")
-    token = v1.encrypt_dict({"bearer_token": "cross_container_secret"})
-    assert v2.decrypt_dict(token) == {"bearer_token": "cross_container_secret"}
+def test_secret_vault_refuses_missing_or_placeholder_key():
+    """F-10: the derivable fallback key is gone; weak keys are refused loudly."""
+    with pytest.raises(RuntimeError, match="AISEC_ENCRYPTION_KEY"):
+        SecretVault(key_material="")
+    with pytest.raises(RuntimeError, match="AISEC_ENCRYPTION_KEY"):
+        SecretVault(key_material="CHANGE_ME_GENERATE_32_BYTE_BASE64_KEY_HERE")
+    SecretVault(key_material="test-master-secret-key-material")
 
 
 def test_detailed_load_metrics_and_delete_scan_history():
@@ -1984,7 +1986,12 @@ async def test_local_ai_terminal_exec_status_clear_and_disable_guard(monkeypatch
     from app.core.config import get_settings
     from app.main import app
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    monkeypatch.setattr(get_settings(), "AISEC_ENABLE_WEB_TERMINAL", True)
+    monkeypatch.setattr(get_settings(), "AISEC_ADMIN_TOKEN", "term-test-token")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers={"X-AISec-Token": "term-test-token"}
+    ) as client:
         cl = await client.post("/api/ai/local/terminal/clear")
         assert cl.status_code == 200
 

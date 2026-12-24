@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import uuid
 from typing import Any
 
 import httpx
@@ -92,6 +93,32 @@ class ZapRunner(BaseRunner):
         except Exception:
             return False
 
+    async def _apply_rate_limit(self, client: httpx.AsyncClient, scope_guard: ScopeGuard) -> str | None:
+        """Cap all ZAP outbound traffic at the scan's rate; returns the rule name to remove afterwards."""
+        if not scope_guard.rate_limiter:
+            return None
+        name = f"aisec_rate_{uuid.uuid4().hex[:8]}"
+        await self._zap_get(
+            client,
+            "/JSON/network/action/addRateLimitRule/",
+            {
+                "description": name,
+                "enabled": "true",
+                "matchRegex": "true",
+                "matchString": ".*",
+                "requestsPerSecond": scope_guard.rate_limiter.rps,
+                "groupBy": "rule",
+            },
+        )
+        return name
+
+    async def _remove_rate_limit(self, client: httpx.AsyncClient, name: str | None) -> None:
+        if name:
+            try:
+                await self._zap_get(client, "/JSON/network/action/removeRateLimitRule/", {"description": name})
+            except Exception:
+                pass
+
     async def _poll_status(self, client: httpx.AsyncClient, view_path: str, scan_id: str, timeout_s: int = 180) -> None:
         deadline = time.monotonic() + timeout_s
         paused = False
@@ -116,6 +143,11 @@ class ZapRunner(BaseRunner):
             if status >= 100:
                 return
             await asyncio.sleep(2.0)
+        # Stop it so it cannot keep sending once this scan's rate-limit rule is removed.
+        try:
+            await self._zap_get(client, view_path.replace("/view/status/", "/action/stop/"), {"scanId": scan_id})
+        except Exception:
+            pass
 
     async def _fetch_all_zap_messages(
         self,
@@ -230,6 +262,8 @@ class ZapRunner(BaseRunner):
                 if ajax_state.get("status") == "stopped":
                     break
                 await asyncio.sleep(2.0)
+            else:
+                await self._zap_get(client, "/JSON/ajaxSpider/action/stop/")
             await self.emit_log("INFO", "OWASP ZAP AJAX Spider finished.")
 
     async def run(self, **kwargs: Any) -> RunnerResult:
@@ -334,7 +368,10 @@ class ZapRunner(BaseRunner):
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
             if await self._is_zap_available(client):
                 await self.emit_log("INFO", f"Connected to OWASP ZAP daemon at {self.base_url}. Starting deep discovery on {target}")
+                rate_rule: str | None = None
                 try:
+                    # Fails closed: if ZAP cannot be rate limited it is not used.
+                    rate_rule = await self._apply_rate_limit(client, scope_guard)
                     await self._run_zap_spiders(client, target, enable_ajax_spider=enable_ajax_spider, max_depth=max_depth)
 
                     # Supplement ZAP with deep JS/sitemap/robots/redirect crawler and seed discovered URLs into ZAP
@@ -393,7 +430,11 @@ class ZapRunner(BaseRunner):
                     await self.stop_all_scans(client)
                     raise
                 except Exception as exc:
+                    if rate_rule:
+                        await self.stop_all_scans(client)
                     await self.emit_log("WARN", f"ZAP daemon error ({exc}); falling back to deep HTTP + Playwright discovery.")
+                finally:
+                    await self._remove_rate_limit(client, rate_rule)
             else:
                 await self.emit_log("WARN", "OWASP ZAP daemon unreachable; running deep HTTP + Playwright browser discovery.")
 
@@ -441,7 +482,9 @@ class ZapRunner(BaseRunner):
 
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
             if await self._is_zap_available(client):
+                rate_rule = None
                 try:
+                    rate_rule = await self._apply_rate_limit(client, scope_guard)
                     for idx, (h_name, h_val) in enumerate((auth_headers or {}).items()):
                         rule_desc = f"aisec_auth_{idx}"
                         await self._zap_get(
@@ -531,8 +574,11 @@ class ZapRunner(BaseRunner):
                     await self.stop_all_scans(client)
                     raise
                 except Exception as exc:
+                    if rate_rule:
+                        await self.stop_all_scans(client)
                     await self.emit_log("WARN", f"ZAP Active Scan error ({exc}); continuing with deep lightweight checks.")
                 finally:
+                    await self._remove_rate_limit(client, rate_rule)
                     for rule_desc in added_rules:
                         try:
                             await self._zap_get(client, "/JSON/replacer/action/removeRule/", {"description": rule_desc})
@@ -618,7 +664,9 @@ class ZapRunner(BaseRunner):
         settings = get_settings()
         if settings.RUNNER_MODE == "remote" and settings.ENVIRONMENT != "test" and enable_deep_crawl:
             try:
-                async with httpx.AsyncClient(timeout=120.0) as runner_client:
+                rps = scope_guard.rate_limiter.rps if scope_guard.rate_limiter else None
+                timeout = 120.0 + (max_pages / rps if rps else 0)
+                async with httpx.AsyncClient(timeout=timeout) as runner_client:
                     resp = await runner_client.post(
                         f"{settings.RUNNER_SERVICE_URL.rstrip('/')}/run/discover",
                         json={
@@ -630,6 +678,7 @@ class ZapRunner(BaseRunner):
                             "headers": auth_headers or {},
                             "seed_urls": seed_urls or [],
                             "redact": self.redactor.enabled,
+                            "rate_limit_rps": scope_guard.rate_limiter.rps if scope_guard.rate_limiter else None,
                         },
                         headers={"X-Runner-Token": settings.AISEC_RUNNER_TOKEN},
                     )

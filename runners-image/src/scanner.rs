@@ -1,6 +1,6 @@
 //! Fast concurrent deep HTTP discovery, passive checks, and HAR/Burp XML parsing in Rust.
 
-use crate::security::{is_url_in_scope, redact_text, REDACTED_MARKER};
+use crate::security::{is_url_in_scope, redact_text, RateLimiter, REDACTED_MARKER};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -26,6 +26,8 @@ pub struct DiscoverRequest {
     pub max_depth: usize,
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
+    #[serde(default)]
+    pub rate_limit_rps: Option<u32>,
     #[serde(default)]
     pub headers: HashMap<String, String>,
     #[serde(default)]
@@ -484,6 +486,7 @@ pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
     let max_depth = req.max_depth; // 0 = unlimited
     let concurrency = req.concurrency.clamp(1, 20);
     let redact_enabled = req.redact;
+    let limiter = RateLimiter::new(req.rate_limit_rps);
     let secrets: Vec<String> = req.headers.values().cloned().collect();
 
     let mut queue: VecDeque<(String, usize, bool)> = VecDeque::new();
@@ -601,7 +604,11 @@ pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
                 continue;
             }
             let c = client.clone();
+            let l = limiter.clone();
             join_set.spawn(async move {
+                if let Some(l) = l {
+                    l.acquire().await;
+                }
                 let start = Instant::now();
                 let res = c.get(&url).send().await;
                 let latency_ms = start.elapsed().as_millis() as u64;
@@ -746,7 +753,11 @@ pub async fn run_discover(req: DiscoverRequest) -> DiscoverResponse {
                 continue;
             }
             let c = client.clone();
+            let l = limiter.clone();
             script_set.spawn(async move {
+                if let Some(l) = l {
+                    l.acquire().await;
+                }
                 let res = c.get(&su).send().await;
                 (su, res)
             });
@@ -1197,6 +1208,8 @@ pub struct InjectFastRequest {
     pub cookie: Option<String>,
     #[serde(default = "default_inject_conc")]
     pub concurrency: usize,
+    #[serde(default)]
+    pub rate_limit_rps: Option<u32>,
     #[serde(default = "default_true")]
     pub redact: bool,
 }
@@ -1348,6 +1361,7 @@ async fn send_inject_request(
     content_type: &str,
     shared_headers: &HeaderMap,
     extra_headers: &HashMap<String, String>,
+    limiter: Option<&RateLimiter>,
 ) -> Result<(u16, String, u128), String> {
     let req_method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut builder = client.request(req_method.clone(), url);
@@ -1367,6 +1381,9 @@ async fn send_inject_request(
         builder = builder.body(body.to_string());
     }
 
+    if let Some(l) = limiter {
+        l.acquire().await;
+    }
     let t0 = Instant::now();
     let resp = builder.send().await.map_err(|e| e.to_string())?;
     let latency = t0.elapsed().as_millis();
@@ -1421,6 +1438,7 @@ pub async fn run_inject_fast(req: InjectFastRequest) -> InjectFastResponse {
     let shared_secrets = std::sync::Arc::new(secrets);
 
     let max_conc = req.concurrency.clamp(1, 20);
+    let limiter = RateLimiter::new(req.rate_limit_rps);
     let scopes = req.allowed_scopes.clone();
     let redact = req.redact;
 
@@ -1441,6 +1459,7 @@ pub async fn run_inject_fast(req: InjectFastRequest) -> InjectFastResponse {
         let client = shared_client.clone();
         let hdrs = shared_hdrs.clone();
         let secs = shared_secrets.clone();
+        let limiter = limiter.clone();
         join_set.spawn(async move {
             let mut t_findings: Vec<Value> = Vec::new();
             let mut t_logs: Vec<String> = Vec::new();
@@ -1463,6 +1482,7 @@ pub async fn run_inject_fast(req: InjectFastRequest) -> InjectFastResponse {
                 &base_ct,
                 &hdrs,
                 &target.request_headers,
+                limiter.as_deref(),
             )
             .await;
 
@@ -1495,6 +1515,7 @@ pub async fn run_inject_fast(req: InjectFastRequest) -> InjectFastResponse {
                         &vec_ref.content_type,
                         &hdrs,
                         &target.request_headers,
+                limiter.as_deref(),
                     )
                     .await
                     {
@@ -1527,6 +1548,7 @@ pub async fn run_inject_fast(req: InjectFastRequest) -> InjectFastResponse {
                         &vectors_true[idx].content_type,
                         &hdrs,
                         &target.request_headers,
+                limiter.as_deref(),
                     )
                     .await;
                     let r_false = send_inject_request(
@@ -1537,6 +1559,7 @@ pub async fn run_inject_fast(req: InjectFastRequest) -> InjectFastResponse {
                         &vectors_false[idx].content_type,
                         &hdrs,
                         &target.request_headers,
+                limiter.as_deref(),
                     )
                     .await;
 

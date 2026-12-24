@@ -171,7 +171,13 @@ async def run_phase_1(scan_id: str) -> None:
 
     log_sink = BufferedLogSink(scan_id, ScanState.PROCESS_TESTING_PHASE_1.value, redactor)
     try:
-        scope_guard = ScopeGuard(target_url=target_url, allowed_scopes=allowed_scopes, authorization_confirmed=True)
+        scope_guard = ScopeGuard(
+            target_url=target_url,
+            allowed_scopes=allowed_scopes,
+            authorization_confirmed=True,
+            rate_limit_rps=int(scan_cfg.get("rate_limit_rps") or 10),
+        )
+        await log_sink("INFO", "orchestrator", f"Request rate limit: {scope_guard.rate_limiter.rps} req/s.")
 
         raw_endpoints: list[dict[str, Any]] = []
         raw_findings: list[dict[str, Any]] = []
@@ -375,7 +381,12 @@ async def run_phase_2(scan_id: str) -> None:
         if creds:
             redactor.register_credentials(creds)
 
-        scope_guard = ScopeGuard(target_url=target_url, allowed_scopes=allowed_scopes, authorization_confirmed=True)
+        scope_guard = ScopeGuard(
+            target_url=target_url,
+            allowed_scopes=allowed_scopes,
+            authorization_confirmed=True,
+            rate_limit_rps=int(scan_cfg.get("rate_limit_rps") or 10),
+        )
 
         browser_landed_url: str | None = None
         # Auto-login exchange via HTTP API or Playwright real-browser UI login when username/password supplied

@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from app.core.scope_guard import ScopeGuard
+from app.core.scope_guard import ScopeGuard, is_blocked_address
 from app.core.security import LogRedactor
 
 TOKEN_KEYS = ("access_token", "token", "jwt", "id_token", "auth_token")
@@ -50,10 +50,17 @@ async def exchange_login_credentials(
     payload = {username_field: username, password_field: password}
     modes_to_try = ["json", "form"] if login_mode == "auto" else [login_mode]
 
-    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+    async def block_metadata_redirect(request: httpx.Request) -> None:
+        if is_blocked_address(request.url.host):
+            raise httpx.RequestError("Redirect to a link-local or metadata address blocked.", request=request)
+
+    async with httpx.AsyncClient(
+        timeout=12.0, follow_redirects=True, event_hooks={"request": [block_metadata_redirect]}
+    ) as client:
         last_status = 0
         for mode in modes_to_try:
             try:
+                await scope_guard.throttle()
                 if mode == "form":
                     resp = await client.post(login_url, data=payload)
                 else:

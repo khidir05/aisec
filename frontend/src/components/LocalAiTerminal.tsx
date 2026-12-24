@@ -95,36 +95,17 @@ export function LocalAiTerminal({ onAiChanged, onClose }: LocalAiTerminalProps) 
     }
   };
 
+  // Mirrors the server allowlist in backend/app/core/ai_local.py.
   const isWindows = status?.platform === "win32";
   const presets = [
-    {
-      label: "Install Ollama",
-      cmd: isWindows
-        ? "winget install -e --id Ollama.Ollama --accept-source-agreements --accept-package-agreements"
-        : "curl -fsSL https://ollama.com/install.sh | sh",
-    },
-    {
-      label: "Pull Qwen 2.5 (7B)",
-      cmd: "ollama pull qwen2.5:7b",
-    },
-    {
-      label: "Pull DeepSeek R1 (7B)",
-      cmd: "ollama pull deepseek-r1:7b",
-    },
-    {
-      label: "vLLM Server",
-      cmd: "pip install vllm",
-    },
-    {
-      label: "llama-cpp-python Server",
-      cmd: "pip install \"llama-cpp-python[server]\"",
-    },
-    {
-      label: "Check Local Runtimes",
-      cmd: isWindows
-        ? "Get-Command ollama,python,pip -ErrorAction SilentlyContinue | Select-Object Name,Source"
-        : "which ollama python3 pip uv 2>/dev/null; ollama --version 2>/dev/null || true",
-    },
+    ...(isWindows
+      ? [{ label: "Install Ollama", cmd: "winget install -e --id Ollama.Ollama --accept-source-agreements --accept-package-agreements" }]
+      : []),
+    { label: "Pull Qwen 2.5 (7B)", cmd: "ollama pull qwen2.5:7b" },
+    { label: "Pull DeepSeek R1 (7B)", cmd: "ollama pull deepseek-r1:7b" },
+    { label: "vLLM Server", cmd: "pip install vllm" },
+    { label: "llama-cpp-python Server", cmd: "pip install \"llama-cpp-python[server]\"" },
+    { label: "Check Local Runtimes", cmd: "which ollama python3 pip uv" },
   ];
 
   return (
@@ -200,7 +181,7 @@ export function LocalAiTerminal({ onAiChanged, onClose }: LocalAiTerminalProps) 
 
       {status && !status.enabled && (
         <div className="rounded border border-red-800 bg-red-950/60 px-3 py-2 text-xs text-red-200">
-          Interactive web terminal is disabled by server configuration (`AISEC_ENABLE_WEB_TERMINAL=false`).
+          The web terminal is disabled. Set `AISEC_ENABLE_WEB_TERMINAL=true` and an admin token on the server to enable it.
         </div>
       )}
 
@@ -230,7 +211,7 @@ export function LocalAiTerminal({ onAiChanged, onClose }: LocalAiTerminalProps) 
       >
         {status?.output
           ? status.output
-          : "# Interactive shell ready. Pick an Install Template above or enter any shell command to install and launch another local AI engine."}
+          : "# Pick a template above. Only allowlisted commands run (ollama, pip install for vLLM / llama-cpp-python); there is no shell."}
       </pre>
 
       {error && (
@@ -269,7 +250,7 @@ export function LocalAiTerminal({ onAiChanged, onClose }: LocalAiTerminalProps) 
               }
             }
           }}
-          placeholder="Enter command to install or run another local AI (Press Enter to run)..."
+          placeholder="Enter an allowlisted command, e.g. ollama pull qwen2.5:7b"
           aria-label="Local AI terminal command input"
           className="flex-1 min-h-[38px] rounded border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
         />

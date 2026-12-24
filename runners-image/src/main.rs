@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     env,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -23,7 +24,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tempfile::TempDir;
-use tokio::{net::TcpListener, process::Command, sync::Notify, time::timeout};
+use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, sync::Notify, time::timeout};
 use zeroize::Zeroize;
 
 use crate::scanner::{
@@ -64,6 +65,8 @@ struct SqlmapRunRequest {
     risk: u8,
     #[serde(default = "default_one")]
     level: u8,
+    #[serde(default)]
+    delay_seconds: f64,
     #[serde(default = "default_timeout")]
     timeout_seconds: u64,
     #[serde(default = "default_true")]
@@ -124,28 +127,33 @@ async fn run_k6(
     let Ok(tmp_dir) = TempDir::new() else {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    let script_path = tmp_dir.path().join("script.js");
     let summary_path = tmp_dir.path().join("summary.json");
-    if tokio::fs::write(&script_path, req.script_js.as_bytes()).await.is_err() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
 
     let max_wait = req.timeout_seconds.min(cfg.max_k6_duration + 60).clamp(5, 720);
     let mut cmd = Command::new("k6");
+    // The script embeds auth headers, so it goes over stdin and never touches disk.
     cmd.kill_on_drop(true)
         .arg("run")
         .arg("--no-color")
         .arg("--summary-export")
         .arg(&summary_path)
-        .arg(&script_path)
+        .arg("-")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(procs) = req.gomaxprocs {
         cmd.env("GOMAXPROCS", procs.clamp(1, 64).to_string());
     }
+    let run = async {
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(req.script_js.as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    };
 
     let output = tokio::select! {
-        res = timeout(Duration::from_secs(max_wait), cmd.output()) => match res {
+        res = timeout(Duration::from_secs(max_wait), run) => match res {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => {
                 return Ok(Json(ExecResponse {
@@ -190,6 +198,79 @@ async fn run_k6(
     }))
 }
 
+fn one_line(value: &str) -> String {
+    value.replace(['\r', '\n'], " ")
+}
+
+/// Write the target and its credentials to a 0600 sqlmap config file so none of it reaches argv.
+fn write_sqlmap_config(dir: &Path, req: &SqlmapRunRequest) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Indented lines continue the previous value in sqlmap's INI parser.
+    let mut config = format!(
+        "[Target]\nurl = {}\n[Request]\nmethod = {}\n",
+        one_line(&req.target_url),
+        one_line(&req.method).to_uppercase()
+    );
+    if let Some(data) = &req.data {
+        config.push_str(&format!("data = {}\n", data.lines().collect::<Vec<_>>().join("\n ")));
+    }
+    if let Some(cookie) = &req.cookie {
+        config.push_str(&format!("cookie = {}\n", one_line(cookie)));
+    }
+    let headers: Vec<String> = req
+        .headers
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
+        .map(|(k, v)| format!("{}: {}", one_line(k), one_line(v)))
+        .collect();
+    if !headers.is_empty() {
+        config.push_str(&format!("headers = {}\n", headers.join("\n ")));
+    }
+
+    let path = dir.join("request.ini");
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+    file.write_all(config.as_bytes())?;
+    config.zeroize();
+    Ok(path)
+}
+
+fn sqlmap_command(config: &Path, output_dir: &Path, risk: u8, level: u8, delay_seconds: f64) -> Command {
+    let mut cmd = if Path::new("/opt/sqlmap/sqlmap.py").exists() {
+        let mut c = Command::new("python3");
+        c.arg("/opt/sqlmap/sqlmap.py");
+        c
+    } else {
+        Command::new("sqlmap")
+    };
+    // --delay applies per thread, so a rate-limited run uses one thread.
+    let paced = delay_seconds > 0.0;
+    cmd.kill_on_drop(true)
+        .arg("-c")
+        .arg(config)
+        .arg("--batch")
+        .arg("--disable-coloring")
+        .arg("--risk")
+        .arg(risk.to_string())
+        .arg("--level")
+        .arg(level.to_string())
+        .arg("--output-dir")
+        .arg(output_dir)
+        .arg("--timeout")
+        .arg("15")
+        .arg("--retries")
+        .arg("1")
+        .arg("--threads")
+        .arg(if paced { "1" } else { "2" })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if paced {
+        cmd.arg("--delay").arg(format!("{delay_seconds:.3}"));
+    }
+    cmd
+}
+
 async fn run_sqlmap(
     State(cfg): State<Arc<AppConfig>>,
     headers: HeaderMap,
@@ -208,47 +289,10 @@ async fn run_sqlmap(
         secrets.push(c.clone());
     }
 
-    let mut cmd = if std::path::Path::new("/opt/sqlmap/sqlmap.py").exists() {
-        let mut c = Command::new("python3");
-        c.arg("/opt/sqlmap/sqlmap.py");
-        c
-    } else {
-        Command::new("sqlmap")
+    let Ok(config_path) = write_sqlmap_config(tmp_dir.path(), &req) else {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    cmd.kill_on_drop(true)
-        .arg("-u")
-        .arg(&req.target_url)
-        .arg("--batch")
-        .arg("--disable-coloring")
-        .arg("--risk")
-        .arg(bounded_risk.to_string())
-        .arg("--level")
-        .arg(bounded_level.to_string())
-        .arg("--output-dir")
-        .arg(tmp_dir.path())
-        .arg("--timeout")
-        .arg("15")
-        .arg("--retries")
-        .arg("1")
-        .arg("--threads")
-        .arg("2")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    if req.method.to_uppercase() != "GET" {
-        cmd.arg("--method").arg(req.method.to_uppercase());
-    }
-    if let Some(data) = &req.data {
-        cmd.arg("--data").arg(data);
-    }
-    if let Some(cookie) = &req.cookie {
-        cmd.arg("--cookie").arg(cookie);
-    }
-    for (k, v) in &req.headers {
-        if k.to_lowercase() != "cookie" {
-            cmd.arg("--header").arg(format!("{k}: {v}"));
-        }
-    }
+    let mut cmd = sqlmap_command(&config_path, tmp_dir.path(), bounded_risk, bounded_level, req.delay_seconds);
 
     let max_wait = req.timeout_seconds.clamp(10, 300);
     let result = tokio::select! {
@@ -393,4 +437,38 @@ async fn main() {
 
     let listener = TcpListener::bind("0.0.0.0:17490").await.expect("Failed to bind 0.0.0.0:17490");
     axum::serve(listener, app).await.expect("aisec-runners server error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn sqlmap_secrets_stay_out_of_argv() {
+        let dir = TempDir::new().unwrap();
+        let req: SqlmapRunRequest = serde_json::from_value(json!({
+            "target_url": "http://target.test/item?id=1",
+            "method": "POST",
+            "data": "user=a&password=body-secret",
+            "cookie": "session=cookie-secret",
+            "headers": { "Authorization": "Bearer header-secret\nurl = http://evil.test" },
+        }))
+        .unwrap();
+
+        let config = write_sqlmap_config(dir.path(), &req).unwrap();
+        let cmd = sqlmap_command(&config, dir.path(), 1, 1, 0.1);
+        let argv: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let joined = argv.join(" ");
+        for secret in ["cookie-secret", "header-secret", "body-secret"] {
+            assert!(!joined.contains(secret), "{secret} leaked into argv");
+        }
+        assert!(joined.contains("--delay 0.100"));
+
+        let written = std::fs::read_to_string(&config).unwrap();
+        assert!(written.contains("cookie = session=cookie-secret"));
+        assert!(written.contains("headers = Authorization: Bearer header-secret url = http://evil.test"));
+        assert_eq!(written.lines().filter(|l| l.starts_with("url =")).count(), 1);
+        assert_eq!(std::fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 }

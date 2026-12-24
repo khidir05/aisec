@@ -18,7 +18,8 @@ class Settings(BaseSettings):
 
     # Security & Encryption
     AISEC_ENCRYPTION_KEY: str = ""
-    AISEC_ADMIN_TOKEN: str = ""  # Optional dashboard/API access token (disabled when empty)
+    AISEC_ADMIN_TOKEN: str = ""  # API/dashboard access token; generated and persisted when empty
+    AISEC_ALLOW_UNAUTHENTICATED: bool = False  # Explicit opt-out: open dashboard when no token is set
     AISEC_RUNNER_TOKEN: str = "aisec_internal_runner_token_change_me"
     AISEC_EPHEMERAL_TTL_SECONDS: int = 1800
 
@@ -27,7 +28,8 @@ class Settings(BaseSettings):
     AISEC_MAX_CPU_PERCENT: int = 90
     AISEC_GPU_MODE: str = "auto"  # "auto" | "gpu" | "cpu"
     AISEC_BROWSER_VIEW_MODE: str = "off"  # "off" | "screencast" | "novnc"
-    AISEC_ENABLE_WEB_TERMINAL: bool = True
+    AISEC_ENABLE_WEB_TERMINAL: bool = False  # Also requires an admin token
+    AISEC_MAX_RATE_LIMIT_RPS: int = 100  # Ceiling for a scan's rate_limit_rps
     AISEC_MAX_K6_VUS: int = 2000
     AISEC_MAX_K6_DURATION_SECONDS: int = 600
     AISEC_MAX_SQLMAP_RISK: int = 1

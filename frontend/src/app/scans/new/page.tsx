@@ -28,6 +28,7 @@ export default function NewScanPage() {
   const [enableProxyCapture, setEnableProxyCapture] = useState(true);
   const [enableSqlmap, setEnableSqlmap] = useState(true);
   const [enableK6, setEnableK6] = useState(true);
+  const [rateLimitRps, setRateLimitRps] = useState(10);
   const [k6Vus, setK6Vus] = useState(15);
   const [k6Steps, setK6Steps] = useState(5);
   const [k6Duration, setK6Duration] = useState(15);
@@ -107,6 +108,7 @@ export default function NewScanPage() {
           enable_proxy_capture: enableProxyCapture,
           enable_sqlmap: enableSqlmap,
           enable_k6: enableK6,
+          rate_limit_rps: rateLimitRps,
           k6_vus: k6Vus,
           k6_steps: k6Steps,
           k6_duration_seconds: k6Duration,
@@ -221,6 +223,21 @@ export default function NewScanPage() {
             <span>Load &amp; Step-Ramp Test (k6)</span>
           </label>
         </div>
+
+        <label className="block text-xs font-medium sm:max-w-xs">
+          Rate Limit (requests/sec to the target)
+          <input
+            type="number"
+            min={1}
+            max={100}
+            value={rateLimitRps}
+            onChange={(e) => setRateLimitRps(Math.max(1, Number(e.target.value) || 1))}
+            className="mt-1 w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+          />
+          <span className="mt-1 block font-normal text-slate-600 dark:text-slate-400">
+            Applies to crawling, probing and the load test. Raise it to find a load breaking point.
+          </span>
+        </label>
 
         <div className="space-y-2">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
