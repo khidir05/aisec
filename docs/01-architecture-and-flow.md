@@ -25,10 +25,11 @@ stateDiagram-v2
 ### Stage-by-Stage Breakdown
 
 1. **`START_TESTING`**:
-   - Validates target URL, `allowed_scopes`, explicit authorization confirmation (`ScopeGuard`), engine toggles, bounded rate/VU/depth parameters, Crucial Key storage preference, and Pre-Test Document Export settings (format, language, sections, AI endpoint).
+   - Validates target URL, `allowed_scopes`, explicit authorization confirmation (`ScopeGuard` with DNS resolution & cloud metadata refusal), engine toggles, bounded rate (`rate_limit_rps` clamped by `AISEC_MAX_RATE_LIMIT_RPS`), VU/step/depth parameters, Crucial Key storage preference, and Pre-Test Document Export settings (format, language, sections, AI model/endpoint).
    - Creates or reuses a `Project` record and persists a `ScanJob` in PostgreSQL, then dispatches Phase 1 to the Taskiq worker.
 2. **`PROCESS_TESTING_PHASE_1` (Discovery & Classification)**:
-   - Discovers in-scope endpoints using the Web Scanner daemon, `DeepCrawler`, `PlaywrightBrowserCrawler` (for SPA/JS DOM and live XHR interception), Rust Fast Crawler (`POST /run/discover`), imported HAR/XML traffic (`BurpAdapter`), and captured live traffic from `aisec-proxy` (`:17488`).
+   - Discovers in-scope endpoints using the Web Scanner daemon, `DeepCrawler` (with a 2 MB streaming body cap via `fetch_capped`), `PlaywrightBrowserCrawler` (recursive DOM/link hover traversal, form/SPA interaction, live XHR interception, and optional `screencast`/`noVNC` visual monitoring), Rust Fast Crawler (`POST /run/discover`), imported HAR/XML traffic (`BurpAdapter`), and captured live traffic from `aisec-proxy` (`:17488`).
+   - All crawler loops are paced by the shared `RateLimiter` token bucket and `CpuGovernor` (`AISEC_MAX_CPU_PERCENT`, default `90%`).
    - Passes all discovered traffic through `LogicRouter`, which:
      - Marks parameterized `GET` data endpoints (and form/JSON mutation payloads) as SQL probe candidates (`get_data`, `sqlmap_candidate`).
      - Detects authentication requirements (`401`, `403`, auth redirects, `WWW-Authenticate`, or password login forms) and collects trigger context.
@@ -41,8 +42,8 @@ stateDiagram-v2
      - **Persistent**: AES-256-GCM encrypted and stored in `project_credentials` for reuse across future scans.
 4. **`PROCESS_TESTING_CONTINUE` (Phase 2 — Authenticated Deep & Load Testing)**:
    - Resolves credentials (and runs `exchange_login_credentials` if a `login_endpoint` was provided without an explicit token/cookie).
-   - Registers all secret values with `LogRedactor` (`***REDACTED***`) and streams sanitized logs via `BufferedLogSink` over WebSocket.
-   - Runs authenticated active web checks, bounded SQL probing on `LogicRouter`-selected data endpoints, and Load & Stress testing (`aisec-runners` `:17490`) capturing throughput, bandwidth, HTTP `429` counts, and latency percentiles (`avg`, `min`, `med`, `max`, `p90`, `p95`).
+   - Registers all secret values with `LogRedactor` (`***REDACTED***` when redaction is enabled) and streams sanitized logs via `BufferedLogSink` over WebSocket.
+   - Runs authenticated active web checks, bounded SQL probing (`sqlmap` via `0600` `request.ini` + `rust-inject` on `LogicRouter`-selected data endpoints), and multi-step ramping Load & Stress testing (`k6` piped over stdin in `aisec-runners` `:17490`) capturing step-by-step breaking points, per-URL breakdowns, throughput, bandwidth, HTTP `429` counts, and latency percentiles (`avg`, `min`, `med`, `max`, `p90`, `p95`).
 5. **`SHOW_REPORTING` (Normalization & DevTools Workbench)**:
    - `ReportNormalizer` deduplicates, sorts by severity (`CRITICAL` to `INFO`), masks all sensitive data through `LogRedactor`, and builds `UnifiedReportSchema`.
    - Results render in the DevTools-style UI (`Issues`, `Site Map & Network` + `Repeater` / `Decoder` / `Comparer`, `Load & Performance`, `Console & Errors`).
@@ -78,11 +79,12 @@ All host-exposed ports use the uncommon `174xx` range to prevent collisions with
 
 | Component | Technology | Internal Port | Host Port | Role |
 |---|---|---|---|---|
-| **Frontend** | Next.js 15 + TypeScript + Tailwind | `17400` | `17400` | Web dashboard, DevTools viewer, `/api/*` server proxy |
-| **Backend API** | Python 3.11 + FastAPI + SQLAlchemy | `17410` | `17410` | REST API, WebSocket hub, state orchestration, exporters |
-| **Worker** | Taskiq + Redis broker | — | — | Async Phase 1 & Phase 2 execution |
-| **Runners** | Rust (Axum + Tokio) + `k6` + `sqlmap` | `17490` | — | Bounded load/SQL execution, fast HTTP discovery, HAR/XML parser |
-| **Proxy** | Rust (Hyper + Tokio + Axum) | `17488` / `17489` | `17488` | Live HTTP/CONNECT intercepting proxy + control API |
+| **Frontend** | Next.js 15 + TypeScript + Tailwind | `17400` | `17400` | Web dashboard, `AdminTokenGate`, DevTools viewer, Visual Browser pane, `/api/*` server proxy |
+| **Backend API** | Python 3.11 + FastAPI + SQLAlchemy | `17410` | `17410` | REST API, WebSocket hub, admin auth, CPU/GPU governors, state orchestration, exporters |
+| **Worker** | Taskiq + Redis broker | — | — | Async Phase 1 & Phase 2 execution (+ optional on-demand `noVNC` `:17495`) |
+| **Runners** | Rust (Axum + Tokio) + `k6` + `sqlmap` | `17490` | — | Bounded load/SQL execution, `rust-inject`, fast HTTP discovery, HAR/XML parser |
+| **Proxy** | Rust (Hyper + Tokio + Axum) | `17488` / `17489` | `17488` (localhost) | Fail-closed live HTTP/CONNECT intercepting proxy + control API |
 | **Web Scanner** | Headless Web Scanner Daemon | `17480` | — | Spider, AJAX spider, passive & active web scanning |
-| **Database** | PostgreSQL 16 | `5432` | — | Persistent scans, findings, network traces, encrypted keys |
+| **Database** | PostgreSQL 16 | `5432` | — | Persistent scans, findings, network traces, encrypted keys & admin token |
 | **Cache / Broker** | Redis 7 | `6379` | — | Task queue, WebSocket pub/sub, Ephemeral secret TTL vault |
+| **Local AI (Opt)** | Ollama (`--profile local-ai`) | `11434` | `11434` (localhost) | Optional containerized local LLM endpoint for offline AI report export |

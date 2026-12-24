@@ -8,20 +8,25 @@
 
 - **6-Stage Automated Testing Pipeline**  
   Guided state-machine execution from target configuration to final report export:
-  1. **Start Testing** — Target URL, scope allowlist, authorization confirmation, engine toggles, rate limits, Crucial Key policy, and pre-test AI report preferences.
-  2. **Process Testing (Phase 1)** — Unauthenticated reconnaissance via spidering, browser-based SPA crawling, HTTP proxy capture, and intelligent endpoint routing (`LogicRouter`).
+  1. **Start Testing** — Target URL, scope allowlist, authorization confirmation, engine toggles, per-scan rate limit (`AISEC_MAX_RATE_LIMIT_RPS`), multi-step VU ramping (`steps`), Crucial Key policy, and pre-test AI report preferences.
+  2. **Process Testing (Phase 1)** — Unauthenticated reconnaissance via spidering, Playwright SPA/hover/click browser crawling (with optional live CDP Screencast or `noVNC` visual monitor), live Rust HTTP/CONNECT proxy capture, and intelligent endpoint routing (`LogicRouter`).
   3. **Inputting Crucial Key** — Pauses automatically when an authentication wall or login flow is detected, allowing the operator to supply credentials (`Ephemeral` memory/Redis wipe or `Persistent Encrypted` AES-256-GCM storage) or skip authentication.
-  4. **Process Testing (Phase 2)** — Resumes deeper security auditing, SQL injection checks, and load testing across discovered and authenticated endpoints.
-  5. **Show Reporting** — Real-time WebSocket terminal logs, categorized security findings, captured site map & network traffic inspection, and latency/throughput performance metrics.
-  6. **Export Reporting Into Document** — Grounded AI-assisted report synthesis (supporting cloud or local OpenAI-compatible endpoints) exported to Markdown, HTML, JSON, or DOCX.
+  4. **Process Testing (Phase 2)** — Resumes deeper authenticated security auditing, SQL injection probing (`sqlmap` with `0600` config isolation + `rust-inject`), and step-ramping load & breaking-point testing (`k6` piped over stdin).
+  5. **Show Reporting** — Real-time WebSocket terminal logs, categorized security findings, captured site map & network traffic inspection (plus Repeater, Decoder, and Comparer), and per-step / per-URL latency & throughput metrics.
+  6. **Export Reporting Into Document** — Grounded AI-assisted report synthesis (supporting Cloud OpenAI-compatible/Gemini or Local Ollama/LM Studio/vLLM endpoints) exported to Markdown (`.md`), PDF (`.pdf`), or DOCX (`.docx`).
 
 - **Zero-Leak Credential & Secret Hygiene**  
   - Ephemeral Crucial Keys live strictly in memory/Redis during execution and are wiped immediately afterward.  
-  - Persistent project keys are encrypted at rest with AES-256-GCM.  
-  - Optional sensitive-data redaction masks credentials (`***REDACTED***`) across terminal logs, persisted scan artifacts, and AI prompts.
+  - Persistent project keys and generated admin tokens are encrypted at rest with `AES-256-GCM` (requiring a valid `AISEC_ENCRYPTION_KEY`).  
+  - Sensitive-data redaction masks credentials (`***REDACTED***`) by default across logs, traces, findings, and AI prompts, with an optional raw unredacted view toggle in **AI & Settings**.
+
+- **Adaptive CPU Guardrail, GPU Acceleration & Visual Browser**  
+  - `CpuGovernor` keeps worker concurrency and crawler loops below `AISEC_MAX_CPU_PERCENT` (default `90%`).  
+  - Hardware GPU detection (`AISEC_GPU_MODE=auto|gpu|cpu`) and [docker-compose.gpu.yml](docker-compose.gpu.yml) accelerate Playwright Chromium on Intel Iris/UHD/Arc, AMD Radeon (`/dev/dri`), and NVIDIA GPUs.  
+  - Optional live browser inspection supports lightweight CDP screencasts (`screencast`) or an on-demand `noVNC` virtual display (`novnc`).
 
 - **Self-Hosted & Single-Command Deployment**  
-  Designed for isolated Docker Compose deployment using high, collision-free `174xx` default host ports, with no telemetry or mandatory cloud dependencies.
+  Designed for isolated Docker Compose deployment using high, collision-free `174xx` default host ports, optional local Ollama profile (`--profile local-ai`), and zero mandatory cloud dependencies.
 
 ---
 
@@ -42,9 +47,9 @@ Detailed English documentation is available in [`docs/`](docs/):
 
 | Component | Stack | Role |
 |---|---|---|
-| **Frontend Web UI** | Next.js / React / Tailwind CSS | Dashboard, Start Testing wizard, Crucial Key modal, real-time log viewer, findings/performance tabs, and AI Settings (`17400`). Also proxies `/api/*` server-side to the backend. |
-| **Backend & Orchestrator** | Python (FastAPI, SQLAlchemy, Alembic, Redis, WebSockets) | Scan lifecycle state machine, scope validation, endpoint routing, AES-256-GCM secret management, redaction, and AI report export (`17410`). |
-| **Security & Load Runners** | Rust runner service, Python crawlers, Playwright, sqlmap, k6 | High-concurrency runner execution (`17489`/`17490`), SPA & HTTP discovery, SQL injection testing, and load testing. |
+| **Frontend Web UI** | Next.js / React / Tailwind CSS | Dashboard, Start Testing wizard, Admin Token gate, Crucial Key modal, DevTools viewer, Live Visual Browser pane, Local AI selector/terminal, and AI Settings (`17400`). Also proxies `/api/*` server-side to the backend. |
+| **Backend & Orchestrator** | Python (FastAPI, SQLAlchemy, Alembic, Redis, WebSockets) | Scan lifecycle state machine, scope & DNS guardrails, CPU/GPU governors, endpoint routing, AES-256-GCM secret management, redaction, and AI report export (`17410`). |
+| **Security & Load Runners** | Rust runner service, Python crawlers, Playwright, sqlmap, k6 | Concurrent runner execution (`17489`/`17490`), SPA/hover discovery, `rust-inject`, `0600`-isolated SQL probing, and step-ramping load testing. |
 | **Live Traffic Proxy** | Rust (`axum` / `hyper`) | Live HTTP & HTTPS `CONNECT` traffic interception (`17488`). |
 | **Spider Daemon** | OWASP ZAP headless daemon | Traditional and AJAX spidering inside the isolated Compose network (`17480`). |
 | **Data & State Stores** | PostgreSQL (`5432`) & Redis (`6379`) | Persistent scan history, findings, encrypted project credentials, and ephemeral Crucial Key/state queues. |
@@ -79,11 +84,21 @@ Or build from a local repository clone:
 
 ```bash
 cp .env.example .env
-python -c "import os, base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
+python3 -c "import os, base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
 # Paste the generated key into AISEC_ENCRYPTION_KEY in .env
-python -c "import secrets; print(secrets.token_urlsafe(24))"   # AISEC_RUNNER_TOKEN
-python -c "import secrets; print(secrets.token_urlsafe(32))"   # AISEC_ADMIN_TOKEN
+python3 -c "import secrets; print(secrets.token_urlsafe(24))"   # AISEC_RUNNER_TOKEN (required by proxy)
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # AISEC_ADMIN_TOKEN (optional: backend generates one if empty)
 docker compose up --build -d
+```
+
+Optional overlays and profiles:
+
+```bash
+# Hardware GPU acceleration for Playwright Chromium (Intel Iris / AMD / NVIDIA)
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+
+# Built-in local Ollama runtime container (127.0.0.1:11434)
+docker compose --profile local-ai up -d ollama
 ```
 
 ### Option 3: Include Optional Local Test Target
